@@ -1,0 +1,507 @@
+"""The food log: entries, saved foods, weights, and targets, in one SQLite file.
+
+Entries keep a copy of the nutrition they were logged with, so editing or removing a food,
+or a restaurant changing its menu, never rewrites past days.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+import re
+import sqlite3
+import threading
+import uuid
+from contextlib import contextmanager
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+from .nutrition import (MAX_CALORIES, NUTRIENTS, UNITS, LogError, check_label, clean_nutrients, number, positive, scale,
+                        servings_for, totals)
+
+MEALS = ["breakfast", "lunch", "dinner", "snack"]
+TARGETS = ["calories", *NUTRIENTS]
+
+# Each item upgrades the database by one version (PRAGMA user_version).
+MIGRATIONS = ["""
+CREATE TABLE foods (
+    id TEXT PRIMARY KEY, name TEXT NOT NULL, brand TEXT, barcode TEXT, aliases TEXT NOT NULL DEFAULT '[]',
+    serving_description TEXT NOT NULL, serving_grams REAL, serving_millilitres REAL,
+    calories REAL NOT NULL, nutrients TEXT NOT NULL DEFAULT '{}',
+    source TEXT, source_url TEXT, estimate INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL, updated_at TEXT NOT NULL, archived_at TEXT
+);
+CREATE TABLE entries (
+    id TEXT PRIMARY KEY, day TEXT NOT NULL, logged_at TEXT NOT NULL, meal TEXT NOT NULL,
+    food_ref TEXT, name TEXT NOT NULL, brand TEXT, serving_description TEXT,
+    quantity REAL NOT NULL, unit TEXT NOT NULL, servings REAL NOT NULL,
+    calories REAL NOT NULL, nutrients TEXT NOT NULL DEFAULT '{}',
+    source TEXT, source_url TEXT, estimate INTEGER NOT NULL DEFAULT 0, note TEXT,
+    created_at TEXT NOT NULL, updated_at TEXT NOT NULL, deleted_at TEXT
+);
+CREATE INDEX entries_day ON entries (day) WHERE deleted_at IS NULL;
+CREATE TABLE weights (
+    id TEXT PRIMARY KEY, day TEXT NOT NULL, measured_at TEXT NOT NULL, kg REAL NOT NULL,
+    source TEXT, external_id TEXT UNIQUE, created_at TEXT NOT NULL
+);
+CREATE INDEX weights_day ON weights (day);
+CREATE TABLE targets (day TEXT PRIMARY KEY, amounts TEXT NOT NULL);
+"""]
+
+
+def utc_now() -> str:
+    return dt.datetime.now(dt.timezone.utc).isoformat(timespec="milliseconds")
+
+
+def text(value: object, name: str, maximum: int = 200, required: bool = False) -> str | None:
+    if value is None or value == "":
+        if required:
+            raise LogError(f"{name} is required.")
+        return None
+    if not isinstance(value, str):
+        raise LogError(f"{name} must be text.")
+    value = " ".join(value.split())
+    if required and not value:
+        raise LogError(f"{name} is required.")
+    if len(value) > maximum:
+        raise LogError(f"{name} can be at most {maximum} characters.")
+    return value or None
+
+
+def web_url(value: object) -> str | None:
+    url = text(value, "source_url", 1000)
+    if url and not re.match(r"https?://", url):
+        raise LogError("source_url must start with http:// or https://.")
+    return url
+
+
+class Journal:
+    def __init__(self, path: Path, timezone: str = "UTC"):
+        self.zone = ZoneInfo(timezone)
+        self.lock = threading.RLock()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self.db = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
+        self.db.row_factory = sqlite3.Row
+        self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.execute("PRAGMA synchronous=FULL")
+        version = self.db.execute("PRAGMA user_version").fetchone()[0]
+        if version > len(MIGRATIONS):
+            self.db.close()
+            raise RuntimeError(f"{path} was made by a newer version of this server.")
+        for index, script in enumerate(MIGRATIONS[version:], start=version + 1):
+            self.db.executescript(f"BEGIN; {script} PRAGMA user_version={index}; COMMIT;")
+
+    def close(self) -> None:
+        with self.lock:
+            self.db.close()
+
+    @contextmanager
+    def write(self):
+        """One transaction: everything inside is saved, or nothing is."""
+        with self.lock:
+            self.db.execute("BEGIN IMMEDIATE")
+            try:
+                yield self.db
+            except BaseException:
+                self.db.execute("ROLLBACK")
+                raise
+            self.db.execute("COMMIT")
+
+    def rows(self, sql: str, *values) -> list[sqlite3.Row]:
+        with self.lock:
+            return self.db.execute(sql, values).fetchall()
+
+    # MARK: Days and times
+
+    def now(self) -> dt.datetime:
+        return dt.datetime.now(self.zone)
+
+    def day(self, value: object = None) -> str:
+        today = self.now().date()
+        if value in (None, "", "today"):
+            return today.isoformat()
+        if value == "yesterday":
+            return (today - dt.timedelta(days=1)).isoformat()
+        try:
+            if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(value)):
+                raise ValueError
+            return dt.date.fromisoformat(str(value)).isoformat()
+        except ValueError:
+            raise LogError("day must be today, yesterday, or a date like 2026-12-22.") from None
+
+    def moment(self, day: str, time: object) -> dt.datetime:
+        """The local time on a day; the current time when it's today and none was given."""
+        if time in (None, ""):
+            now = self.now()
+            return now if day == now.date().isoformat() else dt.datetime.combine(
+                dt.date.fromisoformat(day), dt.time(12), self.zone)
+        if not isinstance(time, str) or not re.fullmatch(r"([01]?\d|2[0-3]):[0-5]\d", time):
+            raise LogError("time must be 24-hour HH:MM, such as 18:30.")
+        hour, minute = time.split(":")
+        return dt.datetime.combine(dt.date.fromisoformat(day), dt.time(int(hour), int(minute)), self.zone)
+
+    def meal(self, value: object, day: str, time: object, when: dt.datetime) -> str:
+        if value in (None, ""):
+            if time in (None, "") and day != self.now().date().isoformat():
+                raise LogError("Say which meal this was, since it isn't for today.")
+            # The same hours the Calorify app uses.
+            return next((meal for start, end, meal in ((5, 11, "breakfast"), (11, 16, "lunch"), (16, 21, "dinner"))
+                         if start <= when.hour < end), "snack")
+        if value not in MEALS:
+            raise LogError(f"meal must be one of: {', '.join(MEALS)}.")
+        return str(value)
+
+    # MARK: Saved foods
+
+    @staticmethod
+    def _food(row: sqlite3.Row) -> dict:
+        return {
+            "ref": f"my:{row['id']}", "name": row["name"], "brand": row["brand"], "barcode": row["barcode"],
+            "aliases": json.loads(row["aliases"]),
+            "serving": {"description": row["serving_description"], "grams": row["serving_grams"],
+                        "millilitres": row["serving_millilitres"]},
+            "calories": row["calories"], "nutrients": json.loads(row["nutrients"]),
+            "source": row["source"], "sourceUrl": row["source_url"], "estimate": bool(row["estimate"]),
+        }
+
+    def saved_foods(self) -> list[dict]:
+        return [self._food(row) for row in self.rows("SELECT * FROM foods WHERE archived_at IS NULL ORDER BY name COLLATE NOCASE")]
+
+    def saved_food(self, food_id: str) -> dict | None:
+        rows = self.rows("SELECT * FROM foods WHERE id = ? AND archived_at IS NULL", food_id)
+        return self._food(rows[0]) if rows else None
+
+    def food_values(self, food: dict) -> dict:
+        """Checks a food described by the agent or the web page and returns its database columns."""
+        aliases = food.get("aliases") or []
+        if not isinstance(aliases, list) or len(aliases) > 20:
+            raise LogError("aliases must be a list of up to 20 names.")
+        barcode = re.sub(r"\D", "", str(food.get("barcode") or "")) or None
+        if barcode and not 6 <= len(barcode) <= 14:
+            raise LogError("A barcode has 6 to 14 digits.")
+        size = {key: None if food.get(key) is None else positive(food[key], key, 100_000)
+                for key in ("serving_grams", "serving_millilitres")}
+        description = text(food.get("serving_description"), "serving_description")
+        if not description:
+            description = (f"{size['serving_grams']:g} g" if size["serving_grams"] else
+                           f"{size['serving_millilitres']:g} mL" if size["serving_millilitres"] else "1 serving")
+        return {
+            "name": text(food.get("name"), "name", required=True), "brand": text(food.get("brand"), "brand"),
+            "barcode": barcode,
+            "aliases": json.dumps([alias for alias in (text(alias, "alias") for alias in aliases) if alias], ensure_ascii=False),
+            "serving_description": description, **size,
+            "calories": number(food.get("calories"), "calories", maximum=MAX_CALORIES),
+            "nutrients": json.dumps(clean_nutrients(food.get("nutrients"))),
+            "source": text(food.get("source"), "source"), "source_url": web_url(food.get("source_url")),
+            "estimate": int(bool(food.get("estimate"))),
+        }
+
+    def _insert_food(self, db: sqlite3.Connection, values: dict) -> str:
+        food_id, now = uuid.uuid4().hex[:12], utc_now()
+        row = {"id": food_id, **values, "created_at": now, "updated_at": now}
+        db.execute(f"INSERT INTO foods ({', '.join(row)}) VALUES ({', '.join('?' * len(row))})", list(row.values()))
+        return food_id
+
+    def save_food(self, food: dict, ref: str | None = None) -> dict:
+        """Adds a food, or changes the given fields of a saved one."""
+        with self.write() as db:
+            if ref:
+                current = self.saved_food(ref.removeprefix("my:"))
+                if not ref.startswith("my:") or not current:
+                    raise LogError("Only saved foods (refs starting with my:) can be changed.")
+                merged = {
+                    "name": current["name"], "brand": current["brand"], "barcode": current["barcode"],
+                    "aliases": current["aliases"], "serving_description": current["serving"]["description"],
+                    "serving_grams": current["serving"]["grams"], "serving_millilitres": current["serving"]["millilitres"],
+                    "calories": current["calories"], "source": current["source"], "source_url": current["sourceUrl"],
+                    "estimate": current["estimate"], **food,
+                    "nutrients": {**current["nutrients"], **(food.get("nutrients") or {})},
+                }
+                values, food_id = self.food_values(merged), ref.removeprefix("my:")
+                values["updated_at"] = utc_now()
+                db.execute(f"UPDATE foods SET {', '.join(f'{key} = ?' for key in values)} WHERE id = ?",
+                           [*values.values(), food_id])
+            else:
+                food_id = self._insert_food(db, self.food_values(food))
+            return self.saved_food(food_id)
+
+    def remove_food(self, ref: str) -> dict:
+        with self.write() as db:
+            food = self.saved_food(ref.removeprefix("my:")) if ref.startswith("my:") else None
+            if not food:
+                raise LogError("No saved food with that ref.")
+            db.execute("UPDATE foods SET archived_at = ? WHERE id = ?", (utc_now(), ref.removeprefix("my:")))
+            return food
+
+    def frequent_foods(self, limit: int) -> list[dict]:
+        """What gets logged most in the last 60 days, as it was last logged (per serving)."""
+        since = (self.now().date() - dt.timedelta(days=60)).isoformat()
+        rows = self.rows("""
+            SELECT *, COUNT(*) AS times, MAX(logged_at) AS latest FROM entries
+            WHERE deleted_at IS NULL AND day >= ? AND servings > 0
+            GROUP BY COALESCE(food_ref, name || '|' || COALESCE(brand, ''))
+            ORDER BY times DESC, latest DESC LIMIT ?""", since, limit)
+        foods = []
+        for row in rows:
+            saved = self.saved_food(row["food_ref"][3:]) if (row["food_ref"] or "").startswith("my:") else None
+            foods.append({**(saved or {
+                "ref": row["food_ref"], "name": row["name"], "brand": row["brand"],
+                "serving": {"description": row["serving_description"], "grams": None, "millilitres": None},
+                "calories": round(row["calories"] / row["servings"], 1),
+                "nutrients": scale(json.loads(row["nutrients"]), 1 / row["servings"]),
+                "source": row["source"], "sourceUrl": row["source_url"], "estimate": bool(row["estimate"]),
+            }), "timesLogged": row["times"], "usualQuantity": row["quantity"], "usualUnit": row["unit"]})
+        return foods
+
+    # MARK: Entries
+
+    def _entry(self, row: sqlite3.Row) -> dict:
+        return {
+            "id": row["id"], "day": row["day"], "meal": row["meal"],
+            "time": dt.datetime.fromisoformat(row["logged_at"]).astimezone(self.zone).strftime("%H:%M"),
+            "name": row["name"], "brand": row["brand"], "foodRef": row["food_ref"],
+            "quantity": row["quantity"], "unit": row["unit"], "servings": round(row["servings"], 4),
+            "serving": row["serving_description"], "calories": round(row["calories"], 1),
+            "nutrients": json.loads(row["nutrients"]), "source": row["source"], "sourceUrl": row["source_url"],
+            "estimate": bool(row["estimate"]), "note": row["note"],
+        }
+
+    def entry(self, entry_id: str, deleted: bool = False) -> dict:
+        rows = self.rows(f"SELECT * FROM entries WHERE id = ? AND deleted_at IS {'NOT ' if deleted else ''}NULL", entry_id)
+        if not rows:
+            raise LogError(f"No {'deleted ' if deleted else ''}entry with id {entry_id}.")
+        return self._entry(rows[0])
+
+    def log(self, items: list[dict], *, finder, day: object = None, meal: object = None, time: object = None) -> dict:
+        """Logs one or more foods together. Each item has a food `ref`, or its own name and calories."""
+        if not isinstance(items, list) or not 1 <= len(items) <= 30:
+            raise LogError("items must list 1 to 30 foods.")
+        day = self.day(day)
+        when = self.moment(day, time)
+        meal = self.meal(meal, day, time, when)
+        prepared, warnings = [], []
+        # Look everything up before writing, so a slow lookup never holds the database.
+        for item in items:
+            if not isinstance(item, dict):
+                raise LogError("Each item must be an object.")
+            quantity, unit = positive(item.get("quantity", 1), "quantity", 100_000), item.get("unit") or "serving"
+            if item.get("ref"):
+                food, new = finder.get(str(item["ref"])), None
+            else:
+                new = self.food_values(item)
+                food = {"ref": None, "name": new["name"], "brand": new["brand"],
+                        "serving": {"description": new["serving_description"], "grams": new["serving_grams"],
+                                    "millilitres": new["serving_millilitres"]},
+                        "calories": new["calories"], "nutrients": json.loads(new["nutrients"]),
+                        "source": new["source"], "sourceUrl": new["source_url"], "estimate": bool(new["estimate"])}
+                if warning := check_label(food["calories"], food["nutrients"]):
+                    warnings.append(f"{food['name']}: {warning}")
+                if not item.get("save"):
+                    new = None
+            servings = servings_for(quantity, unit, food["serving"]["grams"], food["serving"]["millilitres"])
+            calories = food["calories"] * servings
+            if calories > MAX_CALORIES:
+                raise LogError(f"{food['name']} would be {calories:,.0f} calories. Check the quantity and unit.")
+            prepared.append((item, food, new, quantity, unit, servings, calories))
+
+        recent = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(minutes=10)).isoformat(timespec="milliseconds")
+        ids = []
+        with self.write() as db:
+            for item, food, new, quantity, unit, servings, calories in prepared:
+                ref = f"my:{self._insert_food(db, new)}" if new else food["ref"]
+                if db.execute("SELECT 1 FROM entries WHERE deleted_at IS NULL AND day = ? AND meal = ? AND name = ? "
+                              "AND quantity = ? AND unit = ? AND created_at > ?",
+                              (day, meal, food["name"], quantity, unit, recent)).fetchone():
+                    warnings.append(f"{food['name']} was already logged for this meal in the last 10 minutes. "
+                                    "Delete one if this is a repeat.")
+                now = utc_now()
+                row = {
+                    "id": uuid.uuid4().hex[:12], "day": day, "logged_at": when.astimezone(dt.timezone.utc).isoformat(),
+                    "meal": meal, "food_ref": ref, "name": food["name"], "brand": food["brand"],
+                    "serving_description": food["serving"]["description"], "quantity": quantity, "unit": unit,
+                    "servings": servings, "calories": round(calories, 3),
+                    "nutrients": json.dumps(scale(food["nutrients"], servings)), "source": food["source"],
+                    "source_url": food["sourceUrl"],
+                    # A guessed portion makes the entry an estimate even when the food's label is exact.
+                    "estimate": int(food["estimate"] or bool(item.get("estimate"))),
+                    "note": text(item.get("note"), "note", 500), "created_at": now, "updated_at": now,
+                }
+                db.execute(f"INSERT INTO entries ({', '.join(row)}) VALUES ({', '.join('?' * len(row))})", list(row.values()))
+                ids.append(row["id"])
+        return {"logged": [self.entry(entry_id) for entry_id in ids], "warnings": warnings, "day": self.summary(day)}
+
+    def update_entry(self, entry_id: str, changes: dict) -> dict:
+        """Changes the portion (rescaling nutrition), the numbers themselves, or when it was eaten."""
+        with self.write() as db:
+            before = self.entry(entry_id)
+            row = self.rows("SELECT * FROM entries WHERE id = ?", entry_id)[0]
+            values: dict = {}
+            calories, nutrients = row["calories"], json.loads(row["nutrients"])
+            if "quantity" in changes or "unit" in changes:
+                quantity = positive(changes.get("quantity", row["quantity"]), "quantity", 100_000)
+                unit = changes.get("unit") or row["unit"]
+                if unit == row["unit"]:
+                    servings = row["servings"] * quantity / row["quantity"]
+                else:
+                    servings = self._reunit(row, quantity, unit)
+                factor = servings / row["servings"]
+                calories, nutrients = calories * factor, scale(nutrients, factor)
+                values |= {"quantity": quantity, "unit": unit, "servings": servings}
+            if changes.get("calories") is not None:
+                calories = number(changes["calories"], "calories", maximum=MAX_CALORIES)
+            if calories > MAX_CALORIES:
+                raise LogError(f"That would be {calories:,.0f} calories. Check the quantity and unit.")
+            if changes.get("nutrients") is not None:
+                nutrients |= clean_nutrients(changes["nutrients"])
+            values |= {"calories": round(calories, 3), "nutrients": json.dumps(nutrients)}
+            if changes.get("name") is not None:
+                values["name"] = text(changes["name"], "name", required=True)
+            if "note" in changes:
+                values["note"] = text(changes["note"], "note", 500)
+            if changes.get("estimate") is not None:
+                values["estimate"] = int(bool(changes["estimate"]))
+            if changes.get("meal") is not None:
+                values["meal"] = self.meal(changes["meal"], "", None, self.now())
+            if changes.get("day") is not None or changes.get("time") is not None:
+                day = self.day(changes["day"]) if changes.get("day") is not None else row["day"]
+                values |= {"day": day, "logged_at": self.moment(day, changes.get("time") or before["time"])
+                           .astimezone(dt.timezone.utc).isoformat()}
+            values["updated_at"] = utc_now()
+            db.execute(f"UPDATE entries SET {', '.join(f'{key} = ?' for key in values)} WHERE id = ?",
+                       [*values.values(), entry_id])
+            after = self.entry(entry_id)
+        return {"before": before, "entry": after, "day": self.summary(after["day"])}
+
+    def _reunit(self, row: sqlite3.Row, quantity: float, unit: str) -> float:
+        """Servings for a new unit, using the size of one serving where it's known."""
+        if unit not in UNITS:
+            raise LogError(f"Unknown unit {unit}. Use: {', '.join(UNITS)}.")
+        grams = millilitres = None
+        if (row["food_ref"] or "").startswith("my:") and (food := self.saved_food(row["food_ref"][3:])):
+            grams, millilitres = food["serving"]["grams"], food["serving"]["millilitres"]
+        # "1 sandwich (219 g)" and "250 mL" state the size even when the food is gone.
+        for amount, symbol in re.findall(r"(\d+(?:[.,]\d+)?)\s*(g|ml)\b", row["serving_description"] or "", re.IGNORECASE):
+            if symbol.lower() == "g":
+                grams = grams or float(amount.replace(",", "."))
+            else:
+                millilitres = millilitres or float(amount.replace(",", "."))
+        return servings_for(quantity, unit, grams, millilitres)
+
+    def delete_entry(self, entry_id: str) -> dict:
+        with self.write() as db:
+            entry = self.entry(entry_id)
+            db.execute("UPDATE entries SET deleted_at = ? WHERE id = ?", (utc_now(), entry_id))
+        return {"deleted": entry, "day": self.summary(entry["day"])}
+
+    def restore_entry(self, entry_id: str) -> dict:
+        with self.write() as db:
+            entry = self.entry(entry_id, deleted=True)
+            db.execute("UPDATE entries SET deleted_at = NULL WHERE id = ?", (entry_id,))
+        return {"entry": entry, "day": self.summary(entry["day"])}
+
+    # MARK: Targets and weight
+
+    def targets(self, day: str) -> dict:
+        """The targets in force on a day, so changing them doesn't rewrite the past."""
+        rows = self.rows("SELECT amounts FROM targets WHERE day <= ? ORDER BY day DESC LIMIT 1", day)
+        return json.loads(rows[0]["amounts"]) if rows else {}
+
+    def set_targets(self, changes: dict) -> dict:
+        """Sets daily targets from today on. A null amount removes that target."""
+        unknown = sorted(set(changes) - set(TARGETS))
+        if unknown:
+            raise LogError(f"Unknown targets: {', '.join(unknown)}. Use: {', '.join(TARGETS)}.")
+        with self.write() as db:
+            today = self.day()
+            amounts = self.targets(today)
+            for key, value in changes.items():
+                if value is None:
+                    amounts.pop(key, None)
+                else:
+                    amounts[key] = positive(value, key, 100_000)
+            db.execute("INSERT INTO targets (day, amounts) VALUES (?, ?) ON CONFLICT (day) DO UPDATE SET amounts = excluded.amounts",
+                       (today, json.dumps(amounts)))
+        return amounts
+
+    def log_weight(self, weight: object, unit: object = "kg", day: object = None, time: object = None,
+                   source: object = None) -> dict:
+        if unit not in ("kg", "lb"):
+            raise LogError("unit must be kg or lb.")
+        kg = positive(weight, "weight", 2000) * (0.45359237 if unit == "lb" else 1)
+        if not 20 <= kg <= 500:
+            raise LogError(f"{kg:.1f} kg doesn't look right. Check the weight and unit.")
+        day = self.day(day)
+        with self.write() as db:
+            weight_id = uuid.uuid4().hex[:12]
+            db.execute("INSERT INTO weights (id, day, measured_at, kg, source, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                       (weight_id, day, self.moment(day, time).astimezone(dt.timezone.utc).isoformat(), kg,
+                        text(source, "source"), utc_now()))
+        return {"id": weight_id, "day": day, "kg": round(kg, 2)}
+
+    def delete_weight(self, weight_id: str) -> dict:
+        with self.write() as db:
+            rows = db.execute("SELECT * FROM weights WHERE id = ?", (weight_id,)).fetchall()
+            if not rows:
+                raise LogError(f"No weight with id {weight_id}.")
+            db.execute("DELETE FROM weights WHERE id = ?", (weight_id,))
+        return {"deleted": {"id": weight_id, "day": rows[0]["day"], "kg": round(rows[0]["kg"], 2)}}
+
+    def weights(self, first: str, last: str) -> list[dict]:
+        """The last weigh-in of each day."""
+        rows = self.rows("SELECT id, day, kg, MAX(measured_at) FROM weights WHERE day BETWEEN ? AND ? GROUP BY day ORDER BY day",
+                         first, last)
+        return [{"id": row["id"], "day": row["day"], "kg": round(row["kg"], 2)} for row in rows]
+
+    def weight_on(self, day: str) -> dict | None:
+        """The latest weight up to a day, and how it compares with a week before."""
+        def latest(until: str) -> sqlite3.Row | None:
+            rows = self.rows("SELECT id, day, kg FROM weights WHERE day <= ? ORDER BY measured_at DESC LIMIT 1", until)
+            return rows[0] if rows else None
+        current = latest(day)
+        if not current:
+            return None
+        week_before = (dt.date.fromisoformat(current["day"]) - dt.timedelta(days=7)).isoformat()
+        earlier = latest(week_before)
+        # A comparison with something much older than a week would be misleading.
+        if earlier and earlier["day"] < (dt.date.fromisoformat(week_before) - dt.timedelta(days=7)).isoformat():
+            earlier = None
+        return {"id": current["id"], "day": current["day"], "kg": round(current["kg"], 2),
+                "weekChange": round(current["kg"] - earlier["kg"], 2) if earlier else None}
+
+    # MARK: Reading
+
+    def entries(self, day: str) -> list[dict]:
+        return [self._entry(row) for row in
+                self.rows("SELECT * FROM entries WHERE day = ? AND deleted_at IS NULL ORDER BY logged_at, created_at, rowid", day)]
+
+    def summary(self, day: str) -> dict:
+        """Totals, targets, and what's left, without the entries."""
+        entries, targets = self.entries(day), self.targets(day)
+        eaten = totals(entries)
+        remaining = {key: round(amount - (eaten["calories"] if key == "calories" else eaten["nutrients"].get(key, 0)), 1)
+                     for key, amount in targets.items()}
+        return {"day": day, "entryCount": len(entries), "eaten": eaten, "targets": targets, "remaining": remaining}
+
+    def full_day(self, day: object = None) -> dict:
+        day = self.day(day)
+        entries = self.entries(day)
+        return {
+            **self.summary(day), "today": self.day(), "weight": self.weight_on(day),
+            "meals": [{"meal": meal, "calories": round(sum(entry["calories"] for entry in found), 1), "entries": found}
+                      for meal in MEALS if (found := [entry for entry in entries if entry["meal"] == meal])],
+        }
+
+    def history(self, first: object, last: object = None) -> dict:
+        first, last = self.day(first), self.day(last)
+        start, end = dt.date.fromisoformat(first), dt.date.fromisoformat(last)
+        if not 0 <= (end - start).days <= 366:
+            raise LogError("The range must run forwards and cover at most a year.")
+        days: dict[str, list[dict]] = {}
+        for row in self.rows("SELECT day, calories, nutrients FROM entries WHERE day BETWEEN ? AND ? AND deleted_at IS NULL", first, last):
+            days.setdefault(row["day"], []).append({"calories": row["calories"], "nutrients": json.loads(row["nutrients"])})
+        logged = [{"day": day, **totals(items), "target": self.targets(day).get("calories")} for day, items in sorted(days.items())]
+        # Today is still being eaten, so it would drag the average down.
+        complete = [day["calories"] for day in logged if day["day"] != self.day()]
+        return {"from": first, "to": last, "days": logged, "weights": self.weights(first, last),
+                "averageCalories": round(sum(complete) / len(complete)) if complete else None,
+                "averagedDays": len(complete)}

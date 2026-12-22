@@ -43,11 +43,11 @@ class Store:
     # MARK: Status
 
     def status(self) -> dict[str, dict]:
-        with self.lock:
-            try:
-                return json.loads(self.status_path.read_text(encoding="utf-8"))
-            except (FileNotFoundError, json.JSONDecodeError):
-                return {}
+        # No lock: a refresh holds it for its whole download, and the file is always replaced in one step.
+        try:
+            return json.loads(self.status_path.read_text(encoding="utf-8"))
+        except (FileNotFoundError, json.JSONDecodeError):
+            return {}
 
     def _update_status(self, key: str, **values) -> None:
         with self.lock:
