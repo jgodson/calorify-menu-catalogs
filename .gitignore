@@ -1,7 +1,7 @@
 # Menu data is for personal use only and never belongs in this repository.
-data/
-out/
-input/
+/data/
+/out/
+/input/
 *.har
 *.catalog.json
 

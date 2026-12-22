@@ -8,7 +8,7 @@ import re
 import time
 import urllib.request
 
-USER_AGENT = "calorify-menu-catalogs/1.0 (personal nutrition catalogue; low volume; +https://github.com/jgodson/calorify-menu-catalogs)"
+USER_AGENT = "calorify-server/1.0 (personal nutrition catalogue; low volume)"
 REQUEST_PAUSE_SECONDS = 0.5
 
 # Calorify nutrient ids and the number of decimals kept for each.

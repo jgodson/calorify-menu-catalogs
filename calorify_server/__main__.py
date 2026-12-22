@@ -1,10 +1,10 @@
 """Command line: build a catalogue locally, or run the server.
 
-    python -m menu_catalogs build tim-hortons
-    python -m menu_catalogs build mcdonalds --input mcdonalds.har
-    python -m menu_catalogs build dairy-queen --input "Food & Treats Nutrition.html"
-    python -m menu_catalogs build subway --input CAN_Nutrition_ENG.pdf
-    python -m menu_catalogs serve
+    python -m calorify_server build tim-hortons
+    python -m calorify_server build mcdonalds --input mcdonalds.har
+    python -m calorify_server build dairy-queen --input "Food & Treats Nutrition.html"
+    python -m calorify_server build subway --input CAN_Nutrition_ENG.pdf
+    python -m calorify_server serve
 """
 
 from __future__ import annotations
@@ -47,7 +47,7 @@ def build(source_key: str, inputs: list[Path], out: Path) -> int:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(prog="python -m menu_catalogs", description=__doc__,
+    parser = argparse.ArgumentParser(prog="python -m calorify_server", description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
     build_parser = commands.add_parser("build", help="build one catalogue into a local folder")

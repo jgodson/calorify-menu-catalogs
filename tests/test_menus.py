@@ -13,10 +13,10 @@ from http.server import ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
-from menu_catalogs import dairy_queen, mcdonalds, subway, tim_hortons
-from menu_catalogs.common import CatalogError, validate
-from menu_catalogs.sources import SOURCES
-from menu_catalogs.store import Store
+from calorify_server import dairy_queen, mcdonalds, subway, tim_hortons
+from calorify_server.common import CatalogError, validate
+from calorify_server.sources import SOURCES
+from calorify_server.store import Store
 
 DQ_PAGE = """<html><head><link rel="canonical" href="https://example.test/dq"/></head><body>
 <h3 class="table-group-sub-heading">Blizzard® Treats</h3>
@@ -188,7 +188,7 @@ class StoreAndServerTests(unittest.TestCase):
         self.assertIn("No Dairy Queen", self.store.status()["dairy-queen"]["lastError"])
 
     def serve(self, **env):
-        from menu_catalogs.server import Config, make_handler
+        from calorify_server.server import Config, make_handler
         with mock.patch.dict(os.environ, {"DATA_DIR": self.directory.name, **env}, clear=False):
             config = Config()
         server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(self.store, config))
@@ -220,7 +220,7 @@ class StoreAndServerTests(unittest.TestCase):
         status, _, _ = self.request(f"{base}/catalogs/dairy-queen-ca.catalog.json", headers={"If-None-Match": headers["ETag"]})
         self.assertEqual(status, 304)
 
-        status, _, page = self.request(f"{base}/")
+        status, _, page = self.request(f"{base}/menus")
         self.assertEqual(status, 200)
         self.assertIn(b"Dairy Queen (Canada)", page)
 
