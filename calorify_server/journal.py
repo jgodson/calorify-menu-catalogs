@@ -2,10 +2,14 @@
 
 Entries keep a copy of the nutrition they were logged with, so editing or removing a food,
 or a restaurant changing its menu, never rewrites past days.
+
+Saved foods are shared by everyone on the server. Entries, weights, and targets belong to one person,
+and a Journal only ever reads and changes its own person's.
 """
 
 from __future__ import annotations
 
+import copy
 import datetime as dt
 import json
 import re
@@ -21,9 +25,15 @@ from .nutrition import (MAX_CALORIES, NUTRIENTS, UNITS, LogError, check_label, c
 
 MEALS = ["breakfast", "lunch", "dinner", "snack"]
 TARGETS = ["calories", *NUTRIENTS]
+MAX_SYNC_RECORDS = 1000
 
 # Each item upgrades the database by one version (PRAGMA user_version).
 MIGRATIONS = ["""
+CREATE TABLE people (id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE COLLATE NOCASE, created_at TEXT NOT NULL);
+CREATE TABLE tokens (
+    id TEXT PRIMARY KEY, person TEXT NOT NULL REFERENCES people (id), label TEXT NOT NULL, manage INTEGER NOT NULL,
+    token_hash TEXT NOT NULL UNIQUE, session_hash TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL, last_used_at TEXT
+);
 CREATE TABLE foods (
     id TEXT PRIMARY KEY, name TEXT NOT NULL, brand TEXT, barcode TEXT, aliases TEXT NOT NULL DEFAULT '[]',
     serving_description TEXT NOT NULL, serving_grams REAL, serving_millilitres REAL,
@@ -32,20 +42,20 @@ CREATE TABLE foods (
     created_at TEXT NOT NULL, updated_at TEXT NOT NULL, archived_at TEXT
 );
 CREATE TABLE entries (
-    id TEXT PRIMARY KEY, day TEXT NOT NULL, logged_at TEXT NOT NULL, meal TEXT NOT NULL,
+    id TEXT PRIMARY KEY, person TEXT NOT NULL, day TEXT NOT NULL, logged_at TEXT NOT NULL, meal TEXT NOT NULL,
     food_ref TEXT, name TEXT NOT NULL, brand TEXT, serving_description TEXT,
     quantity REAL NOT NULL, unit TEXT NOT NULL, servings REAL NOT NULL,
     calories REAL NOT NULL, nutrients TEXT NOT NULL DEFAULT '{}',
-    source TEXT, source_url TEXT, estimate INTEGER NOT NULL DEFAULT 0, note TEXT,
-    created_at TEXT NOT NULL, updated_at TEXT NOT NULL, deleted_at TEXT
+    source TEXT, source_url TEXT, estimate INTEGER NOT NULL DEFAULT 0, note TEXT, external_id TEXT,
+    created_at TEXT NOT NULL, updated_at TEXT NOT NULL, deleted_at TEXT, UNIQUE (person, external_id)
 );
-CREATE INDEX entries_day ON entries (day) WHERE deleted_at IS NULL;
+CREATE INDEX entries_day ON entries (person, day) WHERE deleted_at IS NULL;
 CREATE TABLE weights (
-    id TEXT PRIMARY KEY, day TEXT NOT NULL, measured_at TEXT NOT NULL, kg REAL NOT NULL,
-    source TEXT, external_id TEXT UNIQUE, created_at TEXT NOT NULL
+    id TEXT PRIMARY KEY, person TEXT NOT NULL, day TEXT NOT NULL, measured_at TEXT NOT NULL, kg REAL NOT NULL,
+    source TEXT, external_id TEXT, created_at TEXT NOT NULL, UNIQUE (person, external_id)
 );
-CREATE INDEX weights_day ON weights (day);
-CREATE TABLE targets (day TEXT PRIMARY KEY, amounts TEXT NOT NULL);
+CREATE INDEX weights_day ON weights (person, day);
+CREATE TABLE targets (person TEXT NOT NULL, day TEXT NOT NULL, amounts TEXT NOT NULL, PRIMARY KEY (person, day));
 """]
 
 
@@ -77,6 +87,7 @@ def web_url(value: object) -> str | None:
 
 class Journal:
     def __init__(self, path: Path, timezone: str = "UTC"):
+        self.person = ""  # nobody, until for_person
         self.zone = ZoneInfo(timezone)
         self.lock = threading.RLock()
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -90,6 +101,12 @@ class Journal:
             raise RuntimeError(f"{path} was made by a newer version of this server.")
         for index, script in enumerate(MIGRATIONS[version:], start=version + 1):
             self.db.executescript(f"BEGIN; {script} PRAGMA user_version={index}; COMMIT;")
+
+    def for_person(self, person: str) -> Journal:
+        """The same database, as one person."""
+        journal = copy.copy(self)
+        journal.person = person
+        return journal
 
     def close(self) -> None:
         with self.lock:
@@ -234,13 +251,15 @@ class Journal:
             return food
 
     def frequent_foods(self, limit: int) -> list[dict]:
-        """What gets logged most in the last 60 days, as it was last logged (per serving)."""
+        """What gets logged most in the last 60 days, as it was last logged (per serving).
+        Day totals from Apple Health aren't foods, so they're left out."""
         since = (self.now().date() - dt.timedelta(days=60)).isoformat()
         rows = self.rows("""
             SELECT *, COUNT(*) AS times, MAX(logged_at) AS latest FROM entries
-            WHERE deleted_at IS NULL AND day >= ? AND servings > 0
+            WHERE person = ? AND deleted_at IS NULL AND day >= ? AND servings > 0
+              AND COALESCE(external_id, '') NOT LIKE 'health:%'
             GROUP BY COALESCE(food_ref, name || '|' || COALESCE(brand, ''))
-            ORDER BY times DESC, latest DESC LIMIT ?""", since, limit)
+            ORDER BY times DESC, latest DESC LIMIT ?""", self.person, since, limit)
         foods = []
         for row in rows:
             saved = self.saved_food(row["food_ref"][3:]) if (row["food_ref"] or "").startswith("my:") else None
@@ -267,7 +286,8 @@ class Journal:
         }
 
     def entry(self, entry_id: str, deleted: bool = False) -> dict:
-        rows = self.rows(f"SELECT * FROM entries WHERE id = ? AND deleted_at IS {'NOT ' if deleted else ''}NULL", entry_id)
+        rows = self.rows(f"SELECT * FROM entries WHERE person = ? AND id = ? AND deleted_at IS {'NOT ' if deleted else ''}NULL",
+                         self.person, entry_id)
         if not rows:
             raise LogError(f"No {'deleted ' if deleted else ''}entry with id {entry_id}.")
         return self._entry(rows[0])
@@ -309,14 +329,14 @@ class Journal:
         with self.write() as db:
             for item, food, new, quantity, unit, servings, calories in prepared:
                 ref = f"my:{self._insert_food(db, new)}" if new else food["ref"]
-                if db.execute("SELECT 1 FROM entries WHERE deleted_at IS NULL AND day = ? AND meal = ? AND name = ? "
-                              "AND quantity = ? AND unit = ? AND created_at > ?",
-                              (day, meal, food["name"], quantity, unit, recent)).fetchone():
+                if db.execute("SELECT 1 FROM entries WHERE person = ? AND deleted_at IS NULL AND day = ? AND meal = ? "
+                              "AND name = ? AND quantity = ? AND unit = ? AND created_at > ?",
+                              (self.person, day, meal, food["name"], quantity, unit, recent)).fetchone():
                     warnings.append(f"{food['name']} was already logged for this meal in the last 10 minutes. "
                                     "Delete one if this is a repeat.")
                 now = utc_now()
                 row = {
-                    "id": uuid.uuid4().hex[:12], "day": day, "logged_at": when.astimezone(dt.timezone.utc).isoformat(),
+                    "id": uuid.uuid4().hex[:12], "person": self.person, "day": day, "logged_at": when.astimezone(dt.timezone.utc).isoformat(),
                     "meal": meal, "food_ref": ref, "name": food["name"], "brand": food["brand"],
                     "serving_description": food["serving"]["description"], "quantity": quantity, "unit": unit,
                     "servings": servings, "calories": round(calories, 3),
@@ -334,7 +354,7 @@ class Journal:
         """Changes the portion (rescaling nutrition), the numbers themselves, or when it was eaten."""
         with self.write() as db:
             before = self.entry(entry_id)
-            row = self.rows("SELECT * FROM entries WHERE id = ?", entry_id)[0]
+            row = self.rows("SELECT * FROM entries WHERE person = ? AND id = ?", self.person, entry_id)[0]
             values: dict = {}
             calories, nutrients = row["calories"], json.loads(row["nutrients"])
             if "quantity" in changes or "unit" in changes:
@@ -403,7 +423,7 @@ class Journal:
 
     def targets(self, day: str) -> dict:
         """The targets in force on a day, so changing them doesn't rewrite the past."""
-        rows = self.rows("SELECT amounts FROM targets WHERE day <= ? ORDER BY day DESC LIMIT 1", day)
+        rows = self.rows("SELECT amounts FROM targets WHERE person = ? AND day <= ? ORDER BY day DESC LIMIT 1", self.person, day)
         return json.loads(rows[0]["amounts"]) if rows else {}
 
     def set_targets(self, changes: dict) -> dict:
@@ -419,8 +439,9 @@ class Journal:
                     amounts.pop(key, None)
                 else:
                     amounts[key] = positive(value, key, 100_000)
-            db.execute("INSERT INTO targets (day, amounts) VALUES (?, ?) ON CONFLICT (day) DO UPDATE SET amounts = excluded.amounts",
-                       (today, json.dumps(amounts)))
+            db.execute("INSERT INTO targets (person, day, amounts) VALUES (?, ?, ?) "
+                       "ON CONFLICT (person, day) DO UPDATE SET amounts = excluded.amounts",
+                       (self.person, today, json.dumps(amounts)))
         return amounts
 
     def log_weight(self, weight: object, unit: object = "kg", day: object = None, time: object = None,
@@ -433,14 +454,14 @@ class Journal:
         day = self.day(day)
         with self.write() as db:
             weight_id = uuid.uuid4().hex[:12]
-            db.execute("INSERT INTO weights (id, day, measured_at, kg, source, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-                       (weight_id, day, self.moment(day, time).astimezone(dt.timezone.utc).isoformat(), kg,
+            db.execute("INSERT INTO weights (id, person, day, measured_at, kg, source, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                       (weight_id, self.person, day, self.moment(day, time).astimezone(dt.timezone.utc).isoformat(), kg,
                         text(source, "source"), utc_now()))
         return {"id": weight_id, "day": day, "kg": round(kg, 2)}
 
     def delete_weight(self, weight_id: str) -> dict:
         with self.write() as db:
-            rows = db.execute("SELECT * FROM weights WHERE id = ?", (weight_id,)).fetchall()
+            rows = db.execute("SELECT * FROM weights WHERE person = ? AND id = ?", (self.person, weight_id)).fetchall()
             if not rows:
                 raise LogError(f"No weight with id {weight_id}.")
             db.execute("DELETE FROM weights WHERE id = ?", (weight_id,))
@@ -448,14 +469,15 @@ class Journal:
 
     def weights(self, first: str, last: str) -> list[dict]:
         """The last weigh-in of each day."""
-        rows = self.rows("SELECT id, day, kg, MAX(measured_at) FROM weights WHERE day BETWEEN ? AND ? GROUP BY day ORDER BY day",
-                         first, last)
+        rows = self.rows("SELECT id, day, kg, MAX(measured_at) FROM weights WHERE person = ? AND day BETWEEN ? AND ? "
+                         "GROUP BY day ORDER BY day", self.person, first, last)
         return [{"id": row["id"], "day": row["day"], "kg": round(row["kg"], 2)} for row in rows]
 
     def weight_on(self, day: str) -> dict | None:
         """The latest weight up to a day, and how it compares with a week before."""
         def latest(until: str) -> sqlite3.Row | None:
-            rows = self.rows("SELECT id, day, kg FROM weights WHERE day <= ? ORDER BY measured_at DESC LIMIT 1", until)
+            rows = self.rows("SELECT id, day, kg FROM weights WHERE person = ? AND day <= ? ORDER BY measured_at DESC LIMIT 1",
+                             self.person, until)
             return rows[0] if rows else None
         current = latest(day)
         if not current:
@@ -468,11 +490,87 @@ class Journal:
         return {"id": current["id"], "day": current["day"], "kg": round(current["kg"], 2),
                 "weekChange": round(current["kg"] - earlier["kg"], 2) if earlier else None}
 
+    # MARK: Phone sync
+
+    def sync(self, body: dict) -> dict:
+        """Copies records from the phone, which owns them. Sending the same record again changes nothing.
+
+        A record the server can't accept is skipped and named, so it never holds up the rest. An entry
+        deleted here stays deleted, even when the phone sends a newer copy of it.
+        """
+        deleted = body.get("deleted", {})
+        if not isinstance(deleted, dict):
+            raise LogError("deleted must be an object.")
+        lists = [part.get(key, []) for part in (body, deleted) for key in ("entries", "weights")]
+        if not all(isinstance(items, list) and len(items) <= MAX_SYNC_RECORDS for items in lists):
+            raise LogError(f"entries, weights, deleted.entries and deleted.weights must be lists of up to {MAX_SYNC_RECORDS}.")
+        entries, weights, gone_entries, gone_weights = lists
+        if not all(isinstance(item, str) for item in [*gone_entries, *gone_weights]):
+            raise LogError("Deleted records are named by id.")
+
+        skipped, saved = [], 0
+        with self.write() as db:
+            for table, gone in (("entries", gone_entries), ("weights", gone_weights)):
+                db.executemany(f"DELETE FROM {table} WHERE person = ? AND external_id = ?",
+                               [(self.person, external_id) for external_id in gone])
+            for table, items, read in (("entries", entries, self._phone_entry), ("weights", weights, self._phone_weight)):
+                for item in items:
+                    try:
+                        row = read(item)
+                    except LogError as error:
+                        skipped.append({"id": item.get("id") if isinstance(item, dict) else None, "reason": str(error)})
+                        continue
+                    changes = ", ".join(f"{key} = excluded.{key}" for key in row if key != "external_id")
+                    row = {"id": uuid.uuid4().hex[:12], "person": self.person, "created_at": utc_now(), **row}
+                    db.execute(f"INSERT INTO {table} ({', '.join(row)}) VALUES ({', '.join('?' * len(row))}) "
+                               f"ON CONFLICT (person, external_id) DO UPDATE SET {changes}", list(row.values()))
+                    saved += 1
+        return {"saved": saved, "deleted": len(gone_entries) + len(gone_weights), "skipped": skipped}
+
+    @staticmethod
+    def _instant(value: object, name: str) -> dt.datetime:
+        try:
+            moment = dt.datetime.fromisoformat(value if isinstance(value, str) else "")
+            if moment.tzinfo is None:
+                raise ValueError
+            return moment.astimezone(dt.timezone.utc)
+        except (ValueError, OverflowError):
+            raise LogError(f"{name} must be a time with its offset, like 2026-12-22T18:30:00Z.") from None
+
+    def _phone_entry(self, item: object) -> dict:
+        if not isinstance(item, dict):
+            raise LogError("Each entry must be an object.")
+        if item.get("meal") not in MEALS:
+            raise LogError(f"meal must be one of: {', '.join(MEALS)}.")
+        if not item.get("day"):
+            raise LogError("day is required.")
+        return {
+            "external_id": text(item.get("id"), "id", 300, required=True),
+            # The phone's own day: it knows which one the food was eaten on, wherever that was.
+            "day": self.day(item["day"]), "logged_at": self._instant(item.get("logged_at"), "logged_at").isoformat(),
+            "meal": item["meal"], "name": text(item.get("name"), "name", required=True), "brand": text(item.get("brand"), "brand"),
+            "serving_description": text(item.get("portion"), "portion"), "quantity": 1, "unit": "serving", "servings": 1,
+            "calories": number(item.get("calories"), "calories", maximum=MAX_CALORIES),
+            "nutrients": json.dumps(clean_nutrients(item.get("nutrients"))), "source": text(item.get("source"), "source"),
+            "updated_at": utc_now(),
+        }
+
+    def _phone_weight(self, item: object) -> dict:
+        if not isinstance(item, dict):
+            raise LogError("Each weight must be an object.")
+        measured = self._instant(item.get("measured_at"), "measured_at")
+        return {
+            "external_id": text(item.get("id"), "id", 300, required=True),
+            "day": measured.astimezone(self.zone).date().isoformat(), "measured_at": measured.isoformat(),
+            "kg": number(item.get("kg"), "kg", minimum=20, maximum=500), "source": text(item.get("source"), "source"),
+        }
+
     # MARK: Reading
 
     def entries(self, day: str) -> list[dict]:
         return [self._entry(row) for row in
-                self.rows("SELECT * FROM entries WHERE day = ? AND deleted_at IS NULL ORDER BY logged_at, created_at, rowid", day)]
+                self.rows("SELECT * FROM entries WHERE person = ? AND day = ? AND deleted_at IS NULL "
+                          "ORDER BY logged_at, created_at, rowid", self.person, day)]
 
     def summary(self, day: str) -> dict:
         """Totals, targets, and what's left, without the entries."""
@@ -497,7 +595,8 @@ class Journal:
         if not 0 <= (end - start).days <= 366:
             raise LogError("The range must run forwards and cover at most a year.")
         days: dict[str, list[dict]] = {}
-        for row in self.rows("SELECT day, calories, nutrients FROM entries WHERE day BETWEEN ? AND ? AND deleted_at IS NULL", first, last):
+        for row in self.rows("SELECT day, calories, nutrients FROM entries WHERE person = ? AND day BETWEEN ? AND ? "
+                             "AND deleted_at IS NULL", self.person, first, last):
             days.setdefault(row["day"], []).append({"calories": row["calories"], "nutrients": json.loads(row["nutrients"])})
         logged = [{"day": day, **totals(items), "target": self.targets(day).get("calories")} for day, items in sorted(days.items())]
         # Today is still being eaten, so it would drag the average down.

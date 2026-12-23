@@ -9,6 +9,7 @@ Every food has a `ref` that stays valid between searches:
 
 from __future__ import annotations
 
+import copy
 import json
 import re
 import threading
@@ -147,6 +148,12 @@ class FoodFinder:
             "nutrients": {key: float(value) for key, value in food["nutrients"].items()},
             "source": "Health Canada, Canadian Nutrient File 2026", "sourceUrl": None, "estimate": False,
         } for food in data["foods"]]
+
+    def for_person(self, journal) -> FoodFinder:
+        """The same foods and menu cache, with someone else's usual foods."""
+        finder = copy.copy(self)
+        finder.journal = journal
+        return finder
 
     def menu(self) -> list[dict]:
         """Every restaurant item, re-read only when a catalogue file changes."""

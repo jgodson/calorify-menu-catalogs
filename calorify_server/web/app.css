@@ -38,7 +38,7 @@ main { max-width: 1140px; margin: 0 auto; padding: 16px max(16px, env(safe-area-
   position: fixed; z-index: 5; inset: auto 0 0; display: flex; justify-content: space-around; background: var(--card);
   border-top: var(--edge); padding: 10px 12px calc(10px + env(safe-area-inset-bottom));
 }
-.top nav a { padding: 9px 22px; border: 2px solid transparent; border-radius: 14px; text-decoration: none; font-weight: 600; }
+.top nav a { padding: 9px 13px; border: 2px solid transparent; border-radius: 14px; text-decoration: none; font-weight: 600; }
 .top nav a[aria-current] { background: var(--sunflower); color: var(--sunflower-ink); border-color: var(--outline); box-shadow: 2px 2px 0 var(--outline); }
 
 .bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 16px; }
@@ -89,6 +89,26 @@ main { max-width: 1140px; margin: 0 auto; padding: 16px max(16px, env(safe-area-
 .empty-day { text-align: center; padding: 28px 18px; }
 
 .meters + .small { margin-top: 12px; }
+
+/* Settings and menus */
+.row.plain { cursor: default; }
+.row.plain .link { flex: none; }
+.row.plain .tag { margin: 0 6px 0 0; }
+.row-card { display: flex; align-items: center; justify-content: space-between; text-decoration: none; }
+.row-card small { display: block; color: var(--soft); }
+.meal header .link { padding: 0; font-size: 16px; }
+.foot { padding: 4px 18px 18px; }
+.drop { display: grid; justify-items: center; gap: 8px; text-align: center; border-style: dashed; }
+.drop.over { background: var(--mint); color: var(--mint-ink); }
+.card > .actions { margin-top: 12px; }
+.job { font-weight: 600; }
+.job:empty { display: none; }
+.notes { margin: 8px 0 0; padding-left: 20px; }
+.url { margin-top: 8px; overflow-wrap: anywhere; }
+label.button { position: relative; display: inline-flex; font-size: inherit; }
+label.button:has(:disabled) { opacity: .4; }
+label.button:focus-within { outline: 3px solid var(--line); outline-offset: 2px; }
+label.button input.file { position: absolute; width: 1px; height: 1px; min-height: 0; opacity: 0; padding: 0; border: 0; }
 
 /* Trends */
 .chips { display: flex; gap: 10px; margin-bottom: 18px; }

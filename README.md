@@ -5,13 +5,27 @@ A small self-hosted food log. Tell your AI agent what you ate, and see your day 
 - **MCP** at `/mcp`: search foods, look up barcodes, log, correct, undo, record weight, set targets, read history.
 - **Web page** at `/`: today, trends and your foods, on a phone or computer.
 - **Food lookup**: your own foods first, then restaurant menus, common whole foods and Open Food Facts.
-- **Restaurant menus** at `/menus`: also served as catalogues the Calorify iPhone app can subscribe to.
+- **Restaurant menus** under Settings: also served as catalogues the Calorify iPhone app can subscribe to.
+- **Several people**: each has their own log, weight and targets. Saved foods and menus are shared.
+- **Phone sync** at `/api/sync`: the Calorify iPhone app sends weight and nutrition from Apple Health, and foods logged in the app.
 
 > **Personal use.** This repository contains code only. Menu data and your log stay on your own server and are never committed here. Run it on your home network or behind a VPN.
 
+## People and tokens
+
+The first time it starts, the server prints a setup code in its log. Open the web page, enter the code and your name, and save the token it shows you in your password manager.
+
+Then add people and devices under **Settings**. Give each agent, app and browser its own token, so one can be turned off without affecting the rest. A token is shown once and stored only as a hash. Tokens can't manage people or other tokens unless you allow it when creating them, so leave that off for agents and phones.
+
+Locked out? Make a new managing token on the server, for example with `kubectl exec` or `podman exec`:
+
+```sh
+python -m calorify_server token Sam
+```
+
 ## Connecting an agent
 
-Point the agent at `https://your-server/mcp` with the API token as a bearer token. For Hermes, in `config.yaml`:
+Create a token for the agent, then point it at `https://your-server/mcp` with that as a bearer token. For Hermes, in `config.yaml`:
 
 ```yaml
 mcp_servers:
@@ -21,7 +35,13 @@ mcp_servers:
       Authorization: Bearer ${CALORIFY_API_TOKEN}
 ```
 
-The server tells the agent how to use its tools, so no extra prompt is needed. Reading a photo of a label needs a model that accepts images.
+The server tells the agent how to use its tools, so no extra prompt is needed. A token opens one person's log, so an agent that serves two people needs one connection for each. Reading a photo of a label needs a model that accepts images.
+
+## Connecting the iPhone app
+
+In Calorify, open **Settings → Your Server** and enter the server's address and a token made for the phone. The phone sends only what changed since the last sync, and catches up the next time it can reach the server.
+
+The phone owns the records it sends: changing or deleting one there changes it here. Deleting one here keeps it deleted. Apps that write nutrition to Apple Health appear as one total per app per day, so log each food in one place or it counts twice.
 
 ## Restaurant menus
 
@@ -39,21 +59,19 @@ McDonald's and Dairy Queen block automated requests, and this project never trie
 Requires Python 3.11+. Reading Subway's PDF also needs `pdftotext` from poppler (`brew install poppler`, `apk add poppler-utils`, or `apt install poppler-utils`); the container image includes it.
 
 ```sh
-API_TOKEN=$(openssl rand -hex 32) UPLOAD_TOKEN=$(openssl rand -hex 32) python -m calorify_server serve
+python -m calorify_server serve
 ```
 
-Open `http://localhost:8080/` and sign in with the API token. Menu status and uploads are at `/menus`. Catalogues are served at `/catalogs/<id>.catalog.json`.
+Open `http://localhost:8080/` and enter the setup code from the log. Catalogues are served at `/catalogs/<id>.catalog.json`.
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `API_TOKEN` | unset | Required for the food log: the web page, the JSON API and MCP. They are off when unset. |
 | `TIMEZONE` | `UTC` | Decides when a day starts, for example `America/Toronto`. |
-| `UPLOAD_TOKEN` | unset | Required to upload files or trigger refreshes. Uploads are disabled when unset. |
+| `UPLOAD_TOKEN` | unset | Optional. Lets a script upload menus without a person's token. |
 | `READ_TOKEN` | unset | Optional. When set, catalogue URLs need `?token=<READ_TOKEN>`. |
-| `DATA_DIR` | `./data` | Where the food log (`foodlog.db`), catalogues, uploaded inputs, and status are stored. Keep it on persistent storage. |
+| `DATA_DIR` | `./data` | Where the food log (`calorify.db`), catalogues, uploaded inputs, and status are stored. Keep it on persistent storage. |
 | `PORT` | `8080` | Listen port. |
 | `REFRESH_INTERVAL_HOURS` | `168` | How often automatic sources are re-downloaded. Failed refreshes retry after 6 hours. |
-| `PUBLIC_BASE_URL` | from request | Base URL shown on the status page. |
 
 Keep tokens in your secret store; never put them in this repository.
 
@@ -63,21 +81,21 @@ Catalogues are served with strong ETags, so Calorify's automatic updates cost a 
 
 ```sh
 podman build -t calorify-server .
-podman run -p 8080:8080 -v calorify-data:/data -e API_TOKEN=... -e UPLOAD_TOKEN=... -e TIMEZONE=America/Toronto calorify-server
+podman run -p 8080:8080 -v calorify-data:/data -e TIMEZONE=America/Toronto calorify-server
 ```
 
 The image runs as a non-root user and works with a read-only root filesystem (mount `/data` and a writable `/tmp`).
 
 ### Kubernetes
 
-`k8s/` contains a Deployment, Service, Ingress, and PersistentVolumeClaim with `{{PLACEHOLDER}}` values in the style used by kube-manager "manifests" applications (`APP_NAME`, `NAMESPACE`, `IMAGE`, `HOSTNAME`, `SECRET_NAME`, `CONFIGMAP_NAME`, `REGISTRY_SECRET_NAME`). Replace them by hand for other tooling, set the storage class and ingress class for your cluster, and provide `API_TOKEN` (and optionally `UPLOAD_TOKEN` and `READ_TOKEN`) through a Secret. `TIMEZONE` is optional and comes from a ConfigMap (the deploy target's environment variables in kube-manager).
+`k8s/` contains a Deployment, Service, Ingress, and PersistentVolumeClaim with `{{PLACEHOLDER}}` values in the style used by kube-manager "manifests" applications (`APP_NAME`, `NAMESPACE`, `IMAGE`, `HOSTNAME`, `SECRET_NAME`, `CONFIGMAP_NAME`, `REGISTRY_SECRET_NAME`). Replace them by hand for other tooling, set the storage class and ingress class for your cluster, and provide `UPLOAD_TOKEN` and `READ_TOKEN` through a Secret if you use them. `TIMEZONE` is optional and comes from a ConfigMap (the deploy target's environment variables in kube-manager).
 
 ### Backups
 
-`foodlog.db` is the only file that can't be rebuilt. Copy it safely while the server runs with:
+`calorify.db` is the only file that can't be rebuilt. Copy it safely while the server runs with:
 
 ```sh
-python -c "import sqlite3; sqlite3.connect('/data/foodlog.db').backup(sqlite3.connect('/data/foodlog-backup.db'))"
+python -c "import sqlite3; sqlite3.connect('/data/calorify.db').backup(sqlite3.connect('/data/calorify-backup.db'))"
 ```
 
 ## Updating McDonald's, Dairy Queen, and Subway
@@ -90,7 +108,7 @@ Menus change a few times a year. Item ids stay the same between updates, so meal
 2. Open developer tools (⌥⌘I on Mac), select the **Network** tab, and type `itemList` in the filter box.
 3. Click each menu category once (Breakfast, Beef, Chicken, Sandwiches & Wraps, Snacks & Sides, Desserts & Shakes, Beverages, McCafé, McValue Snacks). One `itemList` request appears per category.
 4. Click the download arrow (**Export HAR**).
-5. On the server's `/menus` page, enter your upload token and choose the HAR under McDonald's. The page shows the food count (about 186 in October 2026; a much smaller number usually means a category was missed).
+5. Upload the HAR under **Settings → Restaurant menus**. The page shows the food count (about 186 in October 2026; a much smaller number usually means a category was missed).
 6. Delete the HAR from your computer.
 
 Drinks appear once at the calculator's default size with their volume, so log other sizes by mL.
@@ -99,14 +117,14 @@ Drinks appear once at the calculator's default size with their volume, so log ot
 
 1. Open [dairyqueen.com/en-ca/nutrition/food-treats](https://www.dairyqueen.com/en-ca/nutrition/food-treats/) and wait for the tables to load.
 2. Use **File → Save Page As** (HTML).
-3. On the server's `/menus` page, enter your upload token and choose the saved page under Dairy Queen. Rows DQ publishes with missing values are skipped and listed (about 324 foods in October 2026).
+3. Upload the saved page under **Settings → Restaurant menus**. Rows DQ publishes with missing values are skipped and listed (about 324 foods in October 2026).
 
 ### Subway
 
 1. On [Subway Canada](https://www.subway.com/en-CA), open **Menu → Nutrition** and download the Canada nutrition information PDF.
-2. On the server's `/menus` page, enter your upload token and choose the PDF under Subway. Only the text of its tables is stored (about 190 foods in October 2026, including footlongs). Rows that don't have every column are skipped and listed.
+2. Upload the PDF under **Settings → Restaurant menus**. Only the text of its tables is stored (about 190 foods in October 2026, including footlongs). Rows that don't have every column are skipped and listed.
 
-You can also upload from a terminal:
+You can add several files at once. Each goes to the right restaurant by its type. You can also upload from a terminal, with `UPLOAD_TOKEN` or a person's token:
 
 ```sh
 curl -X POST -H "Authorization: Bearer $UPLOAD_TOKEN" --data-binary @mcdonalds.har \

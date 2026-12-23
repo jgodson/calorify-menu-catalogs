@@ -18,7 +18,7 @@ HANDSHAKE_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26"]
 SERVER_INFO = {"name": "calorify", "title": "Calorify food log", "version": "1.0.0"}
 
 INSTRUCTIONS = """\
-This is one person's private food log. You work out what they ate; the server does the lookups' maths, scaling, and totals.
+This is {whose} private food log. You work out what they ate; the server does the lookups' maths, scaling, and totals.
 
 Logging food:
 1. Call search_foods first, even for foods you know. It covers their saved foods, Canadian restaurant menus, common whole \
@@ -34,7 +34,11 @@ Rules:
 - Set estimate to true whenever the food or the portion is a guess.
 - Act on every warning in a result: fix it, or tell them.
 - Sizes and variants matter (small or large, milk or cream). If several match equally well, ask which one.
+- An entry with the source Apple Health is a whole day's total from their phone. It already counts towards the day, so \
+if they log something it may include, ask before counting it twice.
 - After logging, reply briefly: what was logged with its calories, and the calories left today from the result."""
+SHARED_INSTRUCTIONS = """
+- Saved foods are shared with the other people on this server, so changing or removing one changes it for them too."""
 
 DAY = {"type": "string", "description": "today (default), yesterday, or YYYY-MM-DD"}
 TIME = {"type": "string", "description": "24-hour local time eaten, HH:MM. Leave out for now."}
@@ -214,8 +218,11 @@ class ProtocolError(Exception):
 
 
 class MCPServer:
-    def __init__(self, journal: Journal, finder: FoodFinder):
+    def __init__(self, journal: Journal, finder: FoodFinder, name: str, shared: bool = False):
         self.tools = build_tools(journal, finder)
+        self.instructions = INSTRUCTIONS.replace("{whose}", f"{name}'s")
+        if shared:
+            self.instructions += SHARED_INSTRUCTIONS
 
     def handle(self, raw: bytes, headers) -> tuple[int, dict | None]:
         """Answers one POST body. Returns the HTTP status and the JSON reply, if there is one."""
@@ -269,10 +276,10 @@ class MCPServer:
         if method == "initialize" and not current:
             asked = params.get("protocolVersion")
             return {"protocolVersion": asked if asked in HANDSHAKE_VERSIONS else HANDSHAKE_VERSIONS[0],
-                    "capabilities": {"tools": {}}, "serverInfo": SERVER_INFO, "instructions": INSTRUCTIONS}
+                    "capabilities": {"tools": {}}, "serverInfo": SERVER_INFO, "instructions": self.instructions}
         if method == "server/discover" and current:
             return {**complete, "supportedVersions": [CURRENT_VERSION], "capabilities": {"tools": {}},
-                    "_meta": {"io.modelcontextprotocol/serverInfo": SERVER_INFO}, "instructions": INSTRUCTIONS, **cacheable}
+                    "_meta": {"io.modelcontextprotocol/serverInfo": SERVER_INFO}, "instructions": self.instructions, **cacheable}
         if method == "ping":
             return complete
         if method == "tools/list":

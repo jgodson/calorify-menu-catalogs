@@ -36,14 +36,17 @@ class Store:
         self.catalog_dir = data_dir / "catalogs"
         self.input_dir = data_dir / "inputs"
         self.status_path = data_dir / "status.json"
-        self.lock = threading.RLock()
+        self.lock = threading.Lock()  # guards status.json, and is only held briefly
+        # One restaurant's slow download never holds up another's upload.
+        self.source_locks = {key: threading.Lock() for key in SOURCES}
+        self.refreshing: set[str] = set()
         self.catalog_dir.mkdir(parents=True, exist_ok=True)
         self.input_dir.mkdir(parents=True, exist_ok=True)
 
     # MARK: Status
 
     def status(self) -> dict[str, dict]:
-        # No lock: a refresh holds it for its whole download, and the file is always replaced in one step.
+        # No lock: the file is always replaced in one step.
         try:
             return json.loads(self.status_path.read_text(encoding="utf-8"))
         except (FileNotFoundError, json.JSONDecodeError):
@@ -87,9 +90,26 @@ class Store:
 
     # MARK: Building
 
+    def start_refresh(self, source: Source) -> None:
+        """Refreshes in the background, since a download can outlast a web request. Status has the outcome."""
+        with self.lock:
+            if source.key in self.refreshing:
+                return
+            self.refreshing.add(source.key)
+
+        def run() -> None:
+            try:
+                print(f"[refresh] {source.key}: {self.refresh(source)['foodCount']} foods", flush=True)
+            except Exception as error:  # recorded in status
+                print(f"[refresh] {source.key} failed: {error}", flush=True)
+            finally:
+                with self.lock:
+                    self.refreshing.discard(source.key)
+        threading.Thread(target=run, daemon=True, name=f"refresh-{source.key}").start()
+
     def refresh(self, source: Source) -> dict:
         """Downloads a fetch source, or rebuilds an upload source from its stored input."""
-        with self.lock:
+        with self.source_locks[source.key]:
             try:
                 if source.kind == "fetch":
                     return self._save_catalog(source, source.fetch(), [])
@@ -103,7 +123,7 @@ class Store:
                 raise
 
     def upload(self, source: Source, raw: bytes) -> dict:
-        with self.lock:
+        with self.source_locks[source.key]:
             try:
                 prepared = source.prepare(raw)
                 catalog, notes = source.convert(prepared)
