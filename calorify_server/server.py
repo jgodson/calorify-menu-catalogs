@@ -25,6 +25,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 from .access import Access, Caller, session_value
+from .chat import Chat
 from .common import CatalogError
 from .foods import FoodFinder
 from .journal import Journal
@@ -44,6 +45,7 @@ DATABASE = "calorify.db"
 SESSION_COOKIE = "calorify_session"
 SESSION_SECONDS = 60 * 60 * 24 * 365
 MAX_JSON_BYTES = 1024 * 1024
+MAX_CHAT_BYTES = 9 * 1024 * 1024  # a photo, as text
 MAX_UPLOAD_BYTES = 60 * 1024 * 1024
 RETRY_AFTER_FAILURE_SECONDS = 6 * 60 * 60
 
@@ -72,11 +74,12 @@ def parse_time(value: str | None) -> float | None:
 
 
 class Scheduler(threading.Thread):
-    """Re-downloads fetch sources when they're older than the refresh interval."""
+    """Re-downloads fetch sources when they're older than the refresh interval, and clears old chat photos."""
 
-    def __init__(self, store: Store, config: Config):
+    def __init__(self, store: Store, config: Config, chat: Chat):
         super().__init__(daemon=True, name="scheduler")
         self.store = store
+        self.chat = chat
         self.config = config
 
     def due(self, status: dict) -> bool:
@@ -94,12 +97,15 @@ class Scheduler(threading.Thread):
                     continue
                 if not self.store.read_catalog(source.catalog_id) or self.due(self.store.status().get(source.key, {})):
                     self.store.start_refresh(source)
+            self.chat.tidy()
             time.sleep(60)
 
 
-def make_handler(store: Store, config: Config, journal: Journal | None = None, access: Access | None = None):
+def make_handler(store: Store, config: Config, journal: Journal | None = None, access: Access | None = None,
+                 chat: Chat | None = None):
     # Each person has their own log, food search, and MCP endpoint. The foods and menus behind them are shared.
     everyone = FoodFinder(store, journal) if journal else None
+    chat = chat or (Chat(journal) if journal else None)
 
     @functools.lru_cache(maxsize=64)
     def log_of(person: str) -> tuple[Journal, FoodFinder]:
@@ -184,10 +190,10 @@ def make_handler(store: Store, config: Config, journal: Journal | None = None, a
 
         # MARK: Food log
 
-        def read_json(self) -> dict:
+        def read_json(self, maximum: int = MAX_JSON_BYTES) -> dict:
             length = int(self.headers.get("Content-Length") or 0)
-            if not 0 < length <= MAX_JSON_BYTES:
-                raise LogError("Send a JSON body of up to 1 MB.")
+            if not 0 < length <= maximum:
+                raise LogError(f"Send a JSON body of up to {maximum // 1024 // 1024} MB.")
             try:
                 payload = json.loads(self.rfile.read(length))
             except ValueError:
@@ -241,7 +247,7 @@ def make_handler(store: Store, config: Config, journal: Journal | None = None, a
         def manage(self, parts: list[str]) -> object:
             match (self.command, *parts):
                 case ("GET" | "HEAD", "people"):
-                    return {"people": access.people()}
+                    return {"people": [{**person, "agent": chat.agent(person["id"])} for person in access.people()]}
                 case ("POST", "people"):
                     return access.add_person(self.read_json().get("name"))
                 case ("PATCH", "people", person):
@@ -249,6 +255,10 @@ def make_handler(store: Store, config: Config, journal: Journal | None = None, a
                 case ("POST", "people", person, "tokens"):
                     body = self.read_json()
                     return access.add_token(person, body.get("label"), body.get("manage"))
+                case ("PUT", "people", person, "agent"):
+                    return chat.connect(person, self.read_json())
+                case ("DELETE", "people", person, "agent"):
+                    return chat.disconnect(person)
                 case ("DELETE", "tokens", token_id):
                     return access.revoke(token_id)
             return None
@@ -290,8 +300,16 @@ def make_handler(store: Store, config: Config, journal: Journal | None = None, a
                                               body.get("source"))
                 case ("DELETE", "weights", weight_id):
                     return journal.delete_weight(weight_id)
+                case ("GET" | "HEAD", "sync"):
+                    return journal.changes(query.get("since", 0), full="full" in query)
                 case ("POST", "sync"):
                     return journal.sync(self.read_json())
+                case ("GET" | "HEAD", "chat"):
+                    return chat.recent(journal)
+                case ("GET" | "HEAD", "chat", turn_id):
+                    return chat.get(journal, turn_id, query.get("wait"))
+                case ("POST", "chat"):
+                    return chat.send(journal, caller.name, self.read_json(MAX_CHAT_BYTES))
                 case ("PUT", "targets"):
                     return {"targets": journal.set_targets(self.read_json())}
             return None
@@ -397,10 +415,10 @@ def serve() -> None:
     config = Config()
     store = Store(config.data_dir)
     store.rebuild_uploaded()
-    Scheduler(store, config).start()
     journal = Journal(config.data_dir / DATABASE, config.timezone)
-    access = Access(journal)
-    server = ThreadingHTTPServer(("0.0.0.0", config.port), make_handler(store, config, journal, access))
+    access, chat = Access(journal), Chat(journal)
+    Scheduler(store, config, chat).start()
+    server = ThreadingHTTPServer(("0.0.0.0", config.port), make_handler(store, config, journal, access, chat))
     print(f"[serve] listening on :{config.port}, data in {config.data_dir}, days in {config.timezone}", flush=True)
     if access.needs_setup():
         print(f"[setup] Open the web page and enter this code to begin: {access.setup_code}", flush=True)

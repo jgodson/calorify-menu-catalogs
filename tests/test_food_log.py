@@ -19,7 +19,7 @@ from unittest import mock
 from calorify_server import foods as foods_module
 from calorify_server.access import Access
 from calorify_server.foods import FoodFinder, off_food
-from calorify_server.journal import Journal
+from calorify_server.journal import MIGRATIONS, Journal
 from calorify_server.mcp import CURRENT_VERSION, MCPServer
 from calorify_server.nutrition import LogError, check_label, servings_for, totals
 from calorify_server.server import Config, make_handler
@@ -226,6 +226,117 @@ class PhoneSyncTests(LogTestCase):
         self.assertEqual(self.journal.full_day("2026-12-21")["eaten"]["calories"], 1950)
         self.assertEqual(len(self.journal.weights("2026-12-21", "2026-12-21")), 1)
 
+    def pull(self, since=0, **options):
+        """What the phone would hear about: the changed records by name, then what was deleted."""
+        found = self.journal.changes(since, **options)
+        return [entry["name"] for entry in found["entries"]], found["deleted"]["entries"], found["cursor"]
+
+    def test_the_phone_hears_about_everything_that_changed_here(self):
+        entry_id = self.log({"name": "Soup", "calories": 150}, day="2026-12-21", meal="lunch")["logged"][0]["id"]
+        weight_id = self.journal.log_weight(81, day="2026-12-21")["id"]
+        self.journal.set_targets({"calories": 2100})
+        found = self.journal.changes()
+        soup = found["entries"][0]
+        self.assertEqual((soup["id"], soup["day"], soup["quantity"], soup["unit"], soup["calories"], found["targets"], found["from"]),
+                         (f"server:{entry_id}", "2026-12-21", 1, "serving", 150, {"calories": 2100}, 0))
+        self.assertRegex(soup["logged_at"], r"^2026-12-21T\d\d:00:00Z$")
+        self.assertEqual([(w["id"], w["kg"]) for w in found["weights"]], [(f"server:{weight_id}", 81)])
+
+        cursor = found["cursor"]
+        self.assertEqual(self.pull(cursor), ([], [], cursor))
+        for change, expected in ((lambda: self.journal.update_entry(entry_id, {"quantity": 2}), (["Soup"], [])),
+                                 (lambda: self.journal.delete_entry(entry_id), ([], [f"server:{entry_id}"])),
+                                 (lambda: self.journal.restore_entry(entry_id), (["Soup"], []))):
+            change()
+            *heard, cursor = self.pull(cursor)
+            self.assertEqual(tuple(heard), expected)
+        self.journal.delete_weight(weight_id)
+        self.assertEqual(self.journal.changes(cursor)["deleted"]["weights"], [f"server:{weight_id}"])
+
+    def test_changes_arrive_in_pages_and_start_over_when_the_place_is_lost(self):
+        for name in "ABC":
+            self.log({"name": name, "calories": 1})
+        names, _, cursor = self.pull(limit=2)
+        self.assertEqual((names, self.journal.changes(limit=2)["more"]), (["A", "B"], True))
+        self.assertEqual(self.pull(cursor)[0], ["C"])
+        ahead = self.journal.changes(cursor + 1000)
+        self.assertEqual((ahead["from"], len(ahead["entries"])), (0, 3))
+        for bad in ("x", -1, "1; DROP", None):
+            with self.subTest(since=bad), self.assertRaises(LogError):
+                self.journal.changes(bad)
+
+    def test_a_full_copy_leaves_out_what_the_phone_removed_itself(self):
+        self.journal.sync({"entries": [self.entry(), self.entry(id="health:b", name="B")]})
+        cursor = self.journal.changes()["cursor"]
+        self.journal.sync({"deleted": {"entries": ["health:b"]}})
+        self.assertEqual(self.pull(cursor)[1], ["health:b"])
+        self.assertEqual(self.pull()[1], [])
+        self.assertEqual(self.pull(cursor, full=True)[1], [])
+
+    def test_the_phone_can_change_and_delete_food_logged_here(self):
+        with self.clock(2026, 12, 21, 12):
+            entry_id = self.log({"ref": self.journal.save_food(BAR)["ref"], "quantity": 2})["logged"][0]["id"]
+        before = self.journal.entry(entry_id)
+        sent = self.journal.changes()["entries"][0]
+        record = {key: sent[key] for key in ("id", "day", "logged_at", "meal", "name", "brand", "calories", "nutrients")}
+        cursor = self.journal.changes()["cursor"]
+        self.journal.sync({"entries": [record]})
+        self.assertEqual(self.journal.changes(cursor)["entries"], [], "Sending back the same thing isn't a change")
+        self.journal.sync({"entries": [{**record, "meal": "dinner"}]})
+        self.assertEqual(self.journal.entry(entry_id), {**before, "meal": "dinner"})
+
+        self.journal.sync({"deleted": {"entries": [record["id"]]}})
+        self.assertEqual(self.journal.entries("2026-12-21"), [])
+        self.journal.sync({"entries": [record]})
+        self.assertEqual(self.journal.entries("2026-12-21"), [], "A late edit doesn't bring it back")
+        self.journal.restore_entry(entry_id)
+        self.assertEqual(len(self.journal.entries("2026-12-21")), 1)
+
+        weight = self.journal.log_weight(80)["id"]
+        self.journal.sync({"deleted": {"weights": [f"server:{weight}"]}})
+        self.assertIsNone(self.journal.full_day()["weight"])
+
+    def test_apple_health_totals_are_deleted_here_but_not_edited(self):
+        self.journal.sync({"entries": [self.entry()]})
+        entry_id = self.journal.entries("2026-12-21")[0]["id"]
+        with self.assertRaisesRegex(LogError, "Apple Health"):
+            self.journal.update_entry(entry_id, {"calories": 5})
+        self.journal.delete_entry(entry_id)
+        self.assertEqual(self.pull()[:2], ([], [self.entry()["id"]]))
+
+    def test_an_older_log_offers_what_it_already_had(self):
+        path = self.folder / "older.db"
+        db = sqlite3.connect(path)
+        for version, script in enumerate(MIGRATIONS[:2], start=1):
+            db.executescript(f"{script} PRAGMA user_version={version};")
+        db.execute("INSERT INTO entries (id, person, day, logged_at, meal, name, quantity, unit, servings, calories, created_at, updated_at) "
+                   "VALUES ('a', 'sam', '2026-12-21', '2026-12-21T19:00:00.123+00:00', 'lunch', 'Soup', 1, 'serving', 1, 150, '', '2026-12-21T19:00:00.123+00:00')")
+        db.commit()
+        db.close()
+        journal = Journal(path)
+        self.assertEqual([entry["id"] for entry in journal.for_person("sam").changes()["entries"]], ["server:a"])
+        self.assertEqual(journal.for_person("alex").changes()["entries"], [])
+        journal.close()
+
+    def test_exercise_from_the_phone_raises_that_days_budget(self):
+        with self.clock(2026, 12, 20, 9):
+            self.journal.set_targets({"calories": 2000, "protein": 100})
+        self.journal.sync({"entries": [self.entry(day="2026-12-22", calories=2100)]})
+        self.assertEqual(self.journal.summary("2026-12-22")["remaining"]["calories"], -100)
+        sent = {"exercise": [{"day": "2026-12-22", "calories": 320.25}, {"day": "2026-12-21", "calories": 90}]}
+        self.assertEqual(self.journal.sync(sent), {"saved": 2, "deleted": 0, "skipped": []})
+        day = self.journal.full_day("2026-12-22")
+        self.assertEqual((day["exercise"], day["targets"]["calories"], day["remaining"]["calories"]), (320.2, 2000, 220.2))
+        self.assertEqual(day["remaining"]["protein"], 100 - day["eaten"]["nutrients"].get("protein", 0))
+        self.assertEqual([(found["day"], found["exercise"]) for found in self.journal.history("2026-12-20", "2026-12-22")["days"]],
+                         [("2026-12-22", 320.2)])
+        # Each total replaces the last one, and 0 clears it.
+        self.journal.sync({"exercise": [{"day": "2026-12-22", "calories": 0}]})
+        self.assertEqual(self.journal.exercise("2026-12-01", "2026-12-31"), {"2026-12-21": 90})
+        bad = self.journal.sync({"exercise": [{"day": "2026-12-22", "calories": -5}, {"calories": 5}, {"day": "2026-12-20", "calories": 7}]})
+        self.assertEqual((bad["saved"], [item["id"] for item in bad["skipped"]]), (1, ["2026-12-22", None]))
+        self.assertEqual(self.journal.for_person("someone-else").exercise("2026-12-01", "2026-12-31"), {})
+
     def test_a_bad_record_is_named_and_does_not_hold_up_the_rest(self):
         result = self.journal.sync({
             "entries": [self.entry(), self.entry(id="a", calories=99_999), self.entry(id="b", nutrients={"fat": 1}),
@@ -261,6 +372,9 @@ class PeopleTests(LogTestCase):
                              ([calories], [calories / 5]))
             self.assertEqual([food["calories"] for food in journal.frequent_foods(5)], [calories])
         entry, weight = self.sam.entries(self.sam.day())[0]["id"], self.sam.full_day()["weight"]["id"]
+        self.alex.sync({"deleted": {"entries": [f"server:{entry}"], "weights": [f"server:{weight}"]}})
+        self.assertEqual((self.sam.full_day()["entryCount"], self.sam.full_day()["weight"]["id"]), (1, weight))
+        self.assertNotIn(f"server:{entry}", str(self.alex.changes()))
         for change in (lambda: self.alex.update_entry(entry, {"calories": 1}), lambda: self.alex.delete_entry(entry),
                        lambda: self.alex.delete_weight(weight)):
             with self.assertRaises(LogError):
@@ -339,7 +453,7 @@ class SearchTests(LogTestCase):
         self.assertIsNone(off_food({"code": "1", "product_name": "No calories", "nutriments": {}}))
 
 
-class ServerTests(LogTestCase):
+class ServerTestCase(LogTestCase):
     def setUp(self):
         super().setUp()
         with mock.patch.dict(os.environ, {"UPLOAD_TOKEN": "", "READ_TOKEN": "", "DATA_DIR": str(self.folder)}):
@@ -367,6 +481,8 @@ class ServerTests(LogTestCase):
                 raw = error.read()
                 return error.code, json.loads(raw) if raw else None, error.headers
 
+
+class ServerTests(ServerTestCase):
     def test_every_food_log_route_needs_the_token(self):
         for method, path in (("GET", "/api/day"), ("GET", "/api/foods?q=x"), ("POST", "/api/entries"), ("POST", "/api/sync"), ("PUT", "/api/targets"),
                              ("PATCH", "/api/entries/x"), ("DELETE", "/api/weights/x"), ("POST", "/mcp"), ("GET", "/mcp"), ("GET", "/api/people"), ("GET", "/api/me")):
@@ -468,6 +584,10 @@ class ServerTests(LogTestCase):
         body = {"weights": [{"id": "weight:1", "measured_at": "2026-12-22T15:00:00Z", "kg": 80}]}
         self.assertEqual(self.request("POST", "/api/sync", body)[:2], (200, {"saved": 1, "deleted": 0, "skipped": []}))
         self.assertEqual(self.request("GET", "/api/day?day=2026-12-22")[1]["weight"]["kg"], 80)
+        status, reply, _ = self.request("GET", "/api/sync")
+        self.assertEqual((status, [weight["id"] for weight in reply["weights"]]), (200, ["weight:1"]))
+        self.assertEqual(self.request("GET", f"/api/sync?since={reply['cursor']}")[1]["weights"], [])
+        self.assertEqual(self.request("GET", "/api/sync", headers={"Authorization": "Bearer wrong"})[0], 401)
 
     def test_problems_come_back_as_readable_errors(self):
         self.assertEqual(self.request("POST", "/api/entries", b"{")[0], 422)

@@ -23,7 +23,7 @@ body {
 }
 h1, h2, h3, p { margin: 0; }
 h2 { font-size: 19px; }
-button, input, select { font: inherit; color: inherit; }
+button, input, select, textarea { font: inherit; color: inherit; }
 a { color: inherit; }
 :focus-visible { outline: 3px solid var(--line); outline-offset: 2px; }
 main:focus { outline: none; }
@@ -90,6 +90,20 @@ main { max-width: 1140px; margin: 0 auto; padding: 16px max(16px, env(safe-area-
 
 .meters + .small { margin-top: 12px; }
 
+/* Chat */
+.chat ol { list-style: none; margin: 0 0 14px; padding: 0; display: grid; gap: 14px; }
+.chat li { display: grid; gap: 8px; }
+.said { justify-self: end; max-width: 85%; padding: 8px 14px; border: var(--edge); border-radius: 14px 14px 4px; background: var(--sunflower); color: var(--sunflower-ink); overflow-wrap: anywhere; white-space: pre-wrap; }
+.said .tag { margin: 0 8px 0 0; color: inherit; border-color: currentcolor; }
+.answer { overflow-wrap: anywhere; white-space: pre-line; }
+.logged { display: flex; align-items: center; gap: 14px; margin-top: 6px; border-top: 1px solid var(--rule); white-space: normal; }
+.logged > span:first-child { flex: 1; min-width: 0; }
+.logged small { display: block; color: var(--soft); font-size: 14px; }
+.compose { display: flex; flex-wrap: wrap; align-items: end; justify-content: end; gap: 10px; }
+.compose textarea { flex: 1 1 100%; }
+.agent { padding: 10px 18px; border-top: 1px solid var(--rule); color: var(--soft); font-size: 15px; overflow-wrap: anywhere; }
+.agent + .foot { padding-top: 0; }
+
 /* Settings and menus */
 .row.plain { cursor: default; }
 .row.plain .link { flex: none; }
@@ -97,7 +111,7 @@ main { max-width: 1140px; margin: 0 auto; padding: 16px max(16px, env(safe-area-
 .row-card { display: flex; align-items: center; justify-content: space-between; text-decoration: none; }
 .row-card small { display: block; color: var(--soft); }
 .meal header .link { padding: 0; font-size: 16px; }
-.foot { padding: 4px 18px 18px; }
+.foot { display: flex; flex-wrap: wrap; gap: 12px; padding: 4px 18px 18px; }
 .drop { display: grid; justify-items: center; gap: 8px; text-align: center; border-style: dashed; }
 .drop.over { background: var(--mint); color: var(--mint-ink); }
 .card > .actions { margin-top: 12px; }
@@ -144,7 +158,8 @@ dialog::backdrop { background: rgb(20 20 18 / .5); }
 form, .form { display: grid; gap: 14px; }
 .pair { display: grid; grid-template-columns: repeat(auto-fit, minmax(110px, 1fr)); gap: 12px; }
 label { display: grid; gap: 4px; font-weight: 600; font-size: 15px; min-width: 0; }
-input:not([type=checkbox]), select { width: 100%; min-height: 46px; padding: 8px 12px; background: var(--page); border: var(--edge); border-radius: 12px; font-size: 17px; font-weight: 500; }
+textarea { resize: none; line-height: 1.35; }
+input:not([type=checkbox]), select, textarea { width: 100%; min-height: 46px; padding: 8px 12px; background: var(--page); border: var(--edge); border-radius: 12px; font-size: 17px; font-weight: 500; }
 label.check { display: flex; align-items: center; gap: 10px; font-size: 17px; min-height: 40px; }
 label.check input { width: 22px; height: 22px; accent-color: #1d9e75; }
 .actions { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 12px; margin-top: 4px; }

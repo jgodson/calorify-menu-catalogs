@@ -441,16 +441,16 @@ function caloriesChart(history, title, today) {
     marks.map((mark) => [s("line", { class: "gridline", x1: LEFT, x2: WIDTH, y1: y(mark), y2: y(mark) }), s("text", { x: LEFT - 8, y: y(mark) + 4, "text-anchor": "end" }, whole(mark))]),
     history.days.map((day) => {
       const index = daysBetween(history.from, day.day), top = y(day.calories), left = x(index) - bar / 2, round = Math.min(4, bar / 2, BOTTOM - top);
-      const label = `${dayName(day.day, { weekday: "short", month: "short", day: "numeric" })}${day.day === today ? ", so far" : ""}${day.target ? `, target ${whole(day.target)}` : ""}`;
+      const label = `${dayName(day.day, { weekday: "short", month: "short", day: "numeric" })}${day.day === today ? ", so far" : ""}${day.target ? `, target ${whole(day.target + day.exercise)}` : ""}`;
       return s("g", { tabindex: 0, role: "img", "aria-label": `${whole(day.calories)} calories, ${label}`, ...tipEvents(`${whole(day.calories)} calories`, label) },
         s("rect", { class: "hit", x: x(index) - slot / 2, y: TOP, width: slot, height: BOTTOM - TOP }),
-        s("path", { class: `column${day.target && day.calories > day.target ? " over" : ""}${bar < 9 ? " thin" : ""}`,
+        s("path", { class: `column${day.target && day.calories > day.target + day.exercise ? " over" : ""}${bar < 9 ? " thin" : ""}`,
           d: `M${left} ${BOTTOM}V${top + round}q0 ${-round} ${round} ${-round}h${bar - round * 2}q${round} 0 ${round} ${round}V${BOTTOM}Z` }));
     }),
     target ? [s("line", { class: "target", x1: LEFT, x2: WIDTH, y1: y(target), y2: y(target) }),
       s("line", { class: "target", x1: WIDTH - 128, x2: WIDTH - 104, y1: 6, y2: 6 }), chartNote(`Target ${whole(target)}`)] : null,
     dayLabels(history.from, count, x)));
-  card.append(table(["Day", "Calories", "Target"], history.days.toReversed().map((day) => [dayName(day.day), whole(day.calories), day.target ? whole(day.target) : "–"])));
+  card.append(table(["Day", "Calories", "Target"], history.days.toReversed().map((day) => [dayName(day.day), whole(day.calories), day.target ? whole(day.target + day.exercise) : "–"])));
   return card;
 }
 
@@ -480,15 +480,116 @@ function weightChart(history, title) {
   return card;
 }
 
+// MARK: Chat. The person's own agent answers, and logs what they ate.
+
+const chat = { turns: [], card: null, photo: null, following: null, typing: null };
+
+/** Shrinks a photo so it uploads quickly; labels stay readable at this size. */
+async function shrink(file) {
+  const picture = await createImageBitmap(file).catch(() => { throw new Error("That file isn't a photo this browser can read."); });
+  const scale = Math.min(1, 1600 / Math.max(picture.width, picture.height));
+  const canvas = h("canvas", { width: Math.round(picture.width * scale), height: Math.round(picture.height * scale) });
+  const paper = canvas.getContext("2d");
+  paper.fillStyle = "#fff"; // see-through images would turn black
+  paper.fillRect(0, 0, canvas.width, canvas.height);
+  paper.drawImage(picture, 0, 0, canvas.width, canvas.height);
+  return canvas.toDataURL("image/jpeg", .85);
+}
+
+function chatTurn(turn) {
+  const undo = (entry) => h("button", { class: "link", onclick: (event) => attempt(event.target, async () => {
+    await api("DELETE", `/api/entries/${entry.id}`);
+    toast(`Deleted ${entry.name}`, "Undo", () => attempt(null, async () => { await api("POST", `/api/entries/${entry.id}/restore`); draw(); }));
+    await draw();
+  }) }, "Undo");
+  return h("li", {},
+    h("p", { class: "said" }, turn.photo ? h("span", { class: "tag" }, "Photo") : null, turn.text),
+    h("div", { class: "answer" },
+      turn.state === "waiting" ? h("p", { class: "soft" }, "Working on it…") : turn.error ? h("p", { class: "error" }, turn.error) : h("p", {}, turn.reply),
+      turn.logged.map((entry) => h("div", { class: "logged" }, h("span", {}, entry.name, entry.estimate ? h("span", { class: "tag" }, "estimate") : null, h("small", {}, portion(entry))),
+        h("span", { class: "number" }, whole(entry.calories)), undo(entry)))));
+}
+
+function showTurns() {
+  const list = chat.card.querySelector("ol"), shown = chat.turns.slice(-3);
+  list.replaceChildren(...shown.map(chatTurn));
+  list.hidden = !shown.length;
+}
+
+/** Waits for an answer without holding up the page, then brings the day up to date. */
+async function follow(id) {
+  if (chat.following) return;
+  chat.following = id;
+  let misses = 0;
+  try {
+    while (misses < 5) {
+      let turn;
+      try { turn = await api("GET", `/api/chat/${id}?wait=20`); misses = 0; } catch (error) {
+        if (error instanceof SignedOut) return;
+        misses++;
+        await new Promise((done) => setTimeout(done, 3000));
+        continue;
+      }
+      if (turn.state !== "waiting") break;
+    }
+  } finally { chat.following = null; }
+  if (!document.querySelector("dialog")) await draw();
+}
+
+function chatCard({ turns }) {
+  chat.turns = turns;
+  if (!chat.card) {
+    const words = h("textarea", { rows: 1, maxlength: 4000, "aria-label": "What did you eat?", placeholder: "Had a medium latte…", enterkeyhint: "send" });
+    const file = h("input", { type: "file", accept: "image/*", class: "file", "aria-label": "Add a photo" });
+    const attached = h("p", { class: "small", hidden: true }), problem = h("p", { class: "error", role: "alert" }), send = h("button", { class: "button main" }, "Send");
+    const grow = () => { words.style.height = "auto"; words.style.height = `${Math.min(words.scrollHeight + 4, 160)}px`; };
+    const attach = (photo) => {
+      chat.photo = photo;
+      file.value = "";
+      attached.hidden = !photo;
+      attached.replaceChildren(...(photo ? ["Photo added. ", h("button", { class: "link", type: "button", onclick: () => attach(null) }, "Remove")] : []));
+    };
+    file.addEventListener("change", () => { if (file.files[0]) attempt(null, async () => { problem.textContent = ""; attach(await shrink(file.files[0])); }, problem); });
+    words.addEventListener("input", grow);
+    words.addEventListener("keydown", (event) => { if (event.key === "Enter" && !event.shiftKey && !event.isComposing) { event.preventDefault(); if (!send.disabled) form.requestSubmit(); } });
+    let attemptId = null; // kept after a failed send, so trying again can't log it twice
+    const form = h("form", { onsubmit: (event) => {
+      event.preventDefault();
+      problem.textContent = "";
+      const body = { text: words.value.trim(), photo: chat.photo || undefined };
+      if (!body.text && !body.photo) return words.focus();
+      const same = attemptId && attemptId.text === body.text && attemptId.photo === body.photo;
+      if (!same) attemptId = { ...body, id: Array.from(crypto.getRandomValues(new Uint8Array(12)), (byte) => byte.toString(16).padStart(2, "0")).join("") };
+      attempt(send, async () => {
+        const turn = await api("POST", "/api/chat", attemptId);
+        attemptId = null;
+        words.value = "";
+        grow();
+        attach(null);
+        chat.turns = [...chat.turns.filter(({ id }) => id !== turn.id), turn];
+        showTurns();
+        follow(turn.id);
+      }, problem);
+    } }, h("div", { class: "compose" }, words, h("label", { class: "button" }, "Photo", file), send), attached, problem);
+    chat.card = h("section", { class: "card chat" }, h("h2", {}, "What did you eat?"), h("ol", { "aria-live": "polite" }), form);
+  }
+  showTurns();
+  // Moving the card onto the redrawn page takes the cursor out of it; draw() puts it back.
+  chat.typing = chat.card.contains(document.activeElement) ? document.activeElement : null;
+  const waiting = turns.find(({ state }) => state === "waiting");
+  if (waiting) follow(waiting.id);
+  return chat.card;
+}
+
 // MARK: Pages
 
 function hero(day) {
-  const target = day.targets.calories, eaten = day.eaten.calories, left = Math.round(target - eaten);
+  const { exercise } = day, target = day.targets.calories, budget = target + exercise, eaten = day.eaten.calories, left = Math.round(budget - eaten);
   return h("section", { class: "card hero" },
     h("div", {}, h("strong", {}, whole(target ? Math.abs(left) : eaten)),
       h("p", { class: "what" }, target ? (left < 0 ? "calories over" : "calories left") : "calories eaten"),
-      target ? h("p", { class: "soft" }, `${whole(eaten)} eaten of ${whole(target)}`) : h("button", { class: "link", onclick: () => editTargets(day.targets) }, "Set a daily target")),
-    cookie(target ? eaten / target : 0));
+      target ? h("p", { class: "soft" }, `${whole(eaten)} eaten of ${whole(target)}${exercise >= .5 ? ` + ${whole(exercise)} exercise` : ""}`) : h("button", { class: "link", onclick: () => editTargets(day.targets) }, "Set a daily target")),
+    cookie(target ? eaten / budget : 0));
 }
 
 function macros(day) {
@@ -523,13 +624,14 @@ async function todayPage(wanted) {
   const day = await api("GET", `/api/day${wanted ? `?day=${encodeURIComponent(wanted)}` : ""}`);
   const [week, month] = await Promise.all([api("GET", `/api/history?from=${addDays(day.day, -6)}&to=${day.day}`), api("GET", `/api/history?from=${addDays(day.day, -29)}&to=${day.day}`)]);
   const isToday = day.day === day.today;
+  const talk = isToday ? await api("GET", "/api/chat") : {};
   const go = (to) => { location.hash = to === day.today ? "#/today" : `#/today/${to}`; };
   return [
     h("div", { class: "bar" }, h("button", { class: "round", "aria-label": "Previous day", onclick: () => go(addDays(day.day, -1)) }, "‹"),
       h("h1", {}, dayName(day.day), isToday ? null : h("a", { class: "back small", href: "#/today" }, "Go to today")),
       h("button", { class: "round", "aria-label": "Next day", disabled: day.day >= day.today, onclick: () => go(addDays(day.day, 1)) }, "›")),
     h("div", { class: "columns" },
-      h("div", { class: "stack" }, hero(day), macros(day), day.meals.map(mealCard),
+      h("div", { class: "stack" }, hero(day), talk.connected ? chatCard(talk) : null, macros(day), day.meals.map(mealCard),
         day.entryCount ? null : h("section", { class: "card empty-day" }, h("p", { class: "soft" }, isToday ? "Nothing logged yet today." : "Nothing was logged this day.")),
         h("button", { class: "button main", onclick: () => addFood(day.day) }, "Add food"), weightCard(day)),
       h("div", { class: "stack wide-only" }, caloriesChart(week, "Calories, last 7 days", day.today), weightChart(month, "Weight, last 30 days"))),
@@ -693,6 +795,31 @@ function addDevice(person) {
   }, row);
 }
 
+/** The agent that answers this person in the app and on this page. */
+function connectAgent(person) {
+  const { agent } = person;
+  openDialog(`${person.name}'s agent`, `Answers "What did you eat?" here and in the app. Any agent with an OpenAI-style chat API works.`, (close) => {
+    const url = h("input", { type: "url", required: true, placeholder: "https://agent.example.com/v1", autocomplete: "off", value: agent?.url || "" });
+    const key = h("input", { type: "password", autocomplete: "off", placeholder: agent?.hasKey ? "Leave empty to keep it" : "" });
+    const model = h("input", { autocomplete: "off", placeholder: "Found automatically when there's one", value: agent?.model || "" });
+    const problem = h("p", { class: "error", role: "alert" }), save = h("button", { class: "button main" }, agent ? "Save" : "Connect");
+    const remove = agent && h("button", { class: "button warn", type: "button" }, "Disconnect");
+    remove?.addEventListener("click", () => attempt(remove, async () => { await api("DELETE", `/api/people/${person.id}/agent`); close(); draw(); }, problem));
+    return h("form", { onsubmit: (event) => {
+      event.preventDefault();
+      problem.textContent = "";
+      attempt(save, async () => {
+        await api("PUT", `/api/people/${person.id}/agent`, { url: url.value, key: key.value, model: model.value });
+        close();
+        toast("Agent connected");
+        draw();
+      }, problem);
+    } }, field("Address", url), field("Key", key), field("Model", model),
+      h("p", { class: "soft small" }, `It logs food with its own token, so give it one made for ${person.name} above. Only let it use tools you'd trust everyone with this page to use.`),
+      problem, h("div", { class: "actions" }, remove || h("span"), save));
+  });
+}
+
 async function settingsPage() {
   const me = await api("GET", "/api/me");
   const { people } = me.manage ? await api("GET", "/api/people") : { people: [] };
@@ -709,7 +836,9 @@ async function settingsPage() {
             if (!confirm(`Turn off ${token.label}? It loses access right away.${token.id === me.tokenId ? " You'll be signed out here." : ""}`)) return;
             attempt(null, async () => { await api("DELETE", `/api/tokens/${token.id}`); draw(); });
           } }, "Turn off"))) : h("li", {}, h("p", { class: "soft empty-day" }, "No devices yet."))),
-        h("div", { class: "foot" }, h("button", { class: "button", onclick: () => addDevice(person) }, "Add a device")))),
+        person.agent ? h("p", { class: "agent" }, `Chat agent: ${person.agent.model} at ${new URL(person.agent.url).host}`) : null,
+        h("div", { class: "foot" }, h("button", { class: "button", onclick: () => addDevice(person) }, "Add a device"),
+          h("button", { class: "button", onclick: () => connectAgent(person) }, person.agent ? "Change agent" : "Connect an agent")))),
       me.manage ? h("div", {}, h("button", { class: "button main", onclick: () => askName("Add a person", "They get their own log, weight and targets. Saved foods and menus are shared.", "Name", "", "Add", async (name) => { await api("POST", "/api/people", { name }); }) }, "Add a person")) : null),
   ];
 }
@@ -718,6 +847,7 @@ async function showLogin() {
   const mine = ++drawing;
   document.querySelectorAll("dialog").forEach((dialog) => dialog.close());
   $("top").hidden = true;
+  Object.assign(chat, { turns: [], card: null, photo: null });
   if (document.querySelector(".login form")) return;
   if ((await api("GET", "/api/setup").catch(() => ({}))).needed) return showSetup();
   if (mine !== drawing) return;
@@ -762,6 +892,8 @@ async function draw(moved = false) {
     $("top").hidden = false;
     document.querySelectorAll("[data-page]").forEach((link) => link.dataset.page === (page === "menus" ? "settings" : ["trends", "foods", "settings"].includes(page) ? page : "today") ? link.setAttribute("aria-current", "page") : link.removeAttribute("aria-current"));
     $("main").replaceChildren(...content);
+    if (chat.typing?.isConnected) chat.typing.focus({ preventScroll: true });
+    chat.typing = null;
     [...$("main").querySelectorAll("details")].forEach((item, index) => { item.open = Boolean(open[index]); });
     if (moved) scrollTo(0, 0);
   } catch (error) {

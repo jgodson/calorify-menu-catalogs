@@ -36,6 +36,7 @@ Rules:
 - Sizes and variants matter (small or large, milk or cream). If several match equally well, ask which one.
 - An entry with the source Apple Health is a whole day's total from their phone. It already counts towards the day, so \
 if they log something it may include, ask before counting it twice.
+- What's left already includes the day's exercise calories, which come from their phone. Never add them yourself.
 - After logging, reply briefly: what was logged with its calories, and the calories left today from the result."""
 SHARED_INSTRUCTIONS = """
 - Saved foods are shared with the other people on this server, so changing or removing one changes it for them too."""
