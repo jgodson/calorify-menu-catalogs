@@ -110,8 +110,8 @@ def build_tools(journal: Journal, finder: FoodFinder) -> dict[str, Tool]:
 
     tools = [
         Tool("search_foods", "Search foods",
-             "Find foods to log. Searches saved foods, Canadian restaurant menus (Tim Hortons, McDonald's, Dairy Queen, "
-             "Subway), and common whole foods, then Open Food Facts when nothing matches. Nutrition is per serving. "
+             "Find foods to log. Searches saved foods, Canadian restaurant menus (Tim Hortons, A&W, McDonald's, "
+             "Dairy Queen, Subway), and common whole foods, then Open Food Facts when nothing matches. Nutrition is per serving. "
              "An empty query lists the foods logged most often.",
              schema({"query": {"type": "string", "description": "A few plain words, such as medium double double"},
                      "limit": {"type": "integer", "minimum": 1, "maximum": 25},

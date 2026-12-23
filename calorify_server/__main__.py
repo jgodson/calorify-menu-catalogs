@@ -1,6 +1,7 @@
 """Command line: build a catalogue locally, or run the server.
 
     python -m calorify_server build tim-hortons
+    python -m calorify_server build a-and-w
     python -m calorify_server build mcdonalds --input mcdonalds.har
     python -m calorify_server build dairy-queen --input "Food & Treats Nutrition.html"
     python -m calorify_server build subway --input CAN_Nutrition_ENG.pdf

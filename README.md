@@ -61,6 +61,7 @@ If the app adds exercise or Apple Health active energy to the calorie budget, th
 | Restaurant | How it updates |
 | --- | --- |
 | Tim Hortons (Canada) | Automatically, weekly by default, from the public data timhortons.ca loads its menu from (about 30 requests per refresh, 0.5 s apart). Includes every size, French names, and Regular / Double Double / Double Cream coffee orders. |
+| A&W (Canada) | Automatically, weekly by default, from the public data aw.ca loads its menu from (about 210 requests per refresh, 0.5 s apart, so a few minutes). Includes every size and variant, such as lettuce-wrapped burgers, and French names (about 193 foods in December 2026). Calcium, iron and vitamins are only published as % DV, so they're left out. |
 | McDonald's (Canada) | Upload a HAR captured from the nutrition calculator (steps below). Only the nutrition responses are kept; cookies and the rest of the HAR are discarded. |
 | Dairy Queen (Canada) | Upload the nutrition page saved from your browser (steps below). |
 | Subway (Canada) | Upload Subway's Canada nutrition information PDF (steps below). Each 6-inch sub also gets a footlong with doubled values, as the PDF instructs. Calcium and iron are only published as % DV, so they're left out. |
@@ -150,6 +151,7 @@ Uploaded inputs are stored so that converter improvements are applied automatica
 
 ```sh
 python -m calorify_server build tim-hortons
+python -m calorify_server build a-and-w
 python -m calorify_server build mcdonalds --input mcdonalds.har
 python -m calorify_server build dairy-queen --input "Food & Treats Nutrition.html"
 python -m calorify_server build subway --input CAN_Nutrition_ENG.pdf

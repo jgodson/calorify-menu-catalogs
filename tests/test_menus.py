@@ -15,8 +15,9 @@ from http.server import ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
-from calorify_server import dairy_queen, mcdonalds, subway, tim_hortons
+from calorify_server import a_and_w, dairy_queen, mcdonalds, subway, tim_hortons
 from calorify_server.common import CatalogError, validate
+from calorify_server.foods import FoodFinder
 from calorify_server.sources import SOURCES
 from calorify_server.store import Store
 
@@ -76,6 +77,64 @@ def mcd_har() -> bytes:
         {"request": {"url": "https://example.test/dnaapp/itemList?item=1", "headers": [{"name": "Cookie", "value": "secret"}]},
          "response": {"content": {"text": json.dumps(beef)}}},
     ]}}).encode()
+
+
+def aw_item(slug: str, name: str, calories: float, size: float, options: tuple[str, ...] = (), **values) -> dict:
+    """One size or variant, with the mix of numbers and number strings the site uses."""
+    return {"slug": slug, "item": name, "item_fr": f"{name} FR", "calories": calories, "servingsize": size,
+            "fat": "1.50", "satfat": "0.50", "transfat": "0.00", "cholesterol": 5, "sodium": 75, "carbohydrates": 39,
+            "fibre": 0, "sugar": "38.00", "protein": "2.00", "calcium": "13.00", "calcium_pct": 25, "iron_pct": 10,
+            "options": [{"slug": option} for option in options], **values}
+
+
+def aw_entry(slug: str, name: str) -> dict:
+    return {"slug": slug, "item": {"en": name, "fr": f"{name} FR"}, "subcategory": ""}
+
+
+def aw_site() -> dict[str, object]:
+    """Paths under the menu API and what they return."""
+    cola, mocha = ("fizz-small", "fizz-regular"), ("mocha-small", "mocha-regular", "mocha-large")
+    zero, kids = ("zero-12oz", "zero-20oz"), ("kids-star-star-burger", "kids-star-juice-box", "kids-star-strips")
+    wrap, milk = ("star-burger", "star-burger-wrapped"), ("latte-large-2-milk", "latte-large-oat-beverage")
+    return {
+        "": {
+            "Burgers": {"items": [aw_entry("star-burger", "Star Burger™ "), aw_entry("star-burger", "Star Burger™"),
+                                  aw_entry("ham-melt", "Ham & Melt")]},
+            "Cold Drinks": {"items": [aw_entry("fizz", "A&W Fizz™"), aw_entry("zero", "Zero®"),
+                                      aw_entry("coca-cola", "Coca-Cola®"), aw_entry("diet-coke", "diet Coke®")]},
+            "Featured": {"items": [aw_entry("toy-bear", "Toy Bear")]},
+            "Hot Drinks": {"items": [aw_entry("mocha", "Mocha"), aw_entry("latte", "Latte"), aw_entry("chai", "Chai Latte")]},
+            "Kidspack": {"items": [aw_entry("kids-star", "Kids' Star Burger™"), aw_entry("kids-strips", "Kids' Strips")]},
+            "Sides": {"items": [aw_entry("strips", "Strips"), aw_entry("dip", "Dip")]},
+        },
+        "star-burger/default": aw_item("star-burger", "Star Burger™", 500, 250, wrap),
+        "star-burger-wrapped": aw_item("star-burger-wrapped", "Star Burger™(lettuce-wrapped)", 340, 200, wrap),
+        "ham-melt/default": aw_item("ham-melt", "Ham & Melt", 400, 139, item_fr="Fondant au jambon*", fibre=None),
+        "fizz/default": aw_item("fizz-small", "A&W Fizz™ (Small)", 160, 355, cola),
+        "fizz-regular": aw_item("fizz-regular", "A&W Fizz™ (Regular)", 270, 591, cola),
+        "zero/default": aw_item("zero-12oz", "Zero® (12oz)", 0, 355, zero),
+        "zero-20oz": aw_item("zero-20oz", "Zero® (20oz)", 0, 591, zero),
+        "coca-cola/default": aw_item("coca-cola-small", "Coca-Cola® (Small)", 140, 355),
+        "diet-coke/default": aw_item("diet-coke-small", "diet Coke® (Small)", 0, 355),
+        "latte/default": aw_item("latte-large-2-milk", "Latte (Large - 2% Milk)", 180, 535, milk),
+        "latte-large-oat-beverage": aw_item("latte-large-oat-beverage", "Latte (Large - Oat Beverage)", 220, 535, milk),
+        "chai/default": aw_item("chai-latte-large", "Chai Latte (Large)", 440, 535),
+        "toy-bear/default": aw_item("toy-bear", "Toy Bear", 0, 0),
+        "mocha/default": aw_item("mocha-small", "Mocha (Small)", 250, 295, mocha),
+        "mocha-regular": aw_item("mocha-regular", "Mocha (Regular)", 350, 415, mocha),
+        "mocha-large": aw_item("mocha-large", "Mocha (Large)", 450, 535, mocha),
+        "kids-star/default": aw_item("kids-star-star-burger", "Kids' Star Burger™ (Star Burger)", 280, 95, kids[:2]),
+        "kids-star-juice-box": aw_item("kids-star-juice-box", "Kids' Star Burger™ (Juice Box)", 100, 57, kids[:2]),
+        "kids-strips/default": aw_item("kids-strips-strips-2", "Kids' Strips (Strips - 2)", 200, 100,
+                                       ("kids-strips-strips-2", "kids-strips-juice-box")),
+        "kids-strips-juice-box": aw_item("kids-strips-juice-box", "Kids' Strips (Juice Box)", 100, 57),
+        "strips/default": aw_item("strips-3", "Strips (3)", 300, 150),
+        "dip/default": aw_item("dip-60ml", "Dip (60ml)", 320, 60),
+    }
+
+
+def aw_responses(site: dict[str, object]):
+    return mock.patch.object(a_and_w, "http_json", side_effect=lambda url: site[url.removeprefix(a_and_w.API)])
 
 
 class ConverterTests(unittest.TestCase):
@@ -164,6 +223,59 @@ class ConverterTests(unittest.TestCase):
         self.assertEqual(double_double["id"], "item_1-double-double")
         self.assertEqual(double_double["nameFr"], "Café moyen, Double Double")
 
+    def aw_foods(self) -> dict[str, dict]:
+        with aw_responses(aw_site()) as requests:
+            catalog = a_and_w.build()
+        self.assertEqual(validate(catalog), [])
+        self.assertEqual(requests.call_count, len(aw_site()))  # everything once, even entries listed twice
+        return {food["name"]: food for food in catalog["foods"]}
+
+    def test_a_and_w_reads_sizes_variants_and_nutrition(self):
+        foods = self.aw_foods()
+        self.assertEqual(set(foods), {
+            "Star Burger", "Star Burger (lettuce-wrapped)", "Ham & Melt", "A&W Fizz (Small)", "A&W Fizz (Regular)",
+            "Zero (12oz)", "Zero (20oz)", "Coke (Small)", "Diet Coke (Small)", "Latte (Large)", "Latte (Large - Oat Beverage)",
+            "Chai Latte (Large)", "Mocha (Small)", "Mocha (Regular)", "Mocha (Large)", "Kids' Star Burger",
+            "Kids' Strips (2)", "Juice Box (Kids' Pack)", "Strips (3)", "Dip (60ml)"})
+        burger = foods["Star Burger"]
+        self.assertEqual((burger["id"], burger["brand"], burger["category"]), ("star-burger", "A&W", "Burgers"))
+        self.assertEqual((burger["calories"], burger["serving"]), (500, {"description": "1 item (250 g)", "grams": 250}))
+        # Calcium and iron are left out: they're only shown as % DV.
+        self.assertEqual(burger["nutrients"], {
+            "total_fat": 1.5, "saturated_fat": 0.5, "trans_fat": 0, "cholesterol": 5, "sodium": 75,
+            "carbohydrate": 39, "fibre": 0, "sugars": 38, "protein": 2})
+        self.assertNotIn("fibre", foods["Ham & Melt"]["nutrients"])
+        self.assertEqual(foods["Ham & Melt"]["nameFr"], "Fondant au jambon")
+        self.assertEqual(foods["A&W Fizz (Small)"]["serving"], {"description": "1 small (355 mL)", "millilitres": 355})
+        self.assertEqual(foods["A&W Fizz (Regular)"]["serving"],
+                         {"description": "1 regular, the largest size listed (591 mL)", "millilitres": 591})
+        self.assertEqual(foods["Mocha (Regular)"]["serving"]["description"], "1 regular (415 mL)")
+        self.assertEqual(foods["Latte (Large)"]["serving"]["description"], "1 large, with 2% milk (535 mL)")
+        self.assertEqual(foods["Strips (3)"]["serving"], {"description": "3 pieces (150 g)", "grams": 150})
+        self.assertEqual(foods["Dip (60ml)"]["serving"]["millilitres"], 60)
+
+    def test_a_and_w_names_each_part_of_a_kids_pack(self):
+        foods = self.aw_foods()
+        self.assertEqual((foods["Kids' Star Burger"]["calories"], foods["Kids' Star Burger"]["category"]), (280, "Kids' Pack"))
+        self.assertEqual(foods["Kids' Strips (2)"]["serving"]["description"], "2 pieces (100 g)")
+        self.assertEqual((foods["Juice Box (Kids' Pack)"]["id"], foods["Juice Box (Kids' Pack)"]["calories"]),
+                         ("kids-pack-juice-box", 100))
+
+    def test_a_and_w_survives_a_dropped_connection_and_reports_a_changed_site(self):
+        with mock.patch.object(a_and_w.time, "sleep"):
+            with mock.patch.object(a_and_w, "http_json", side_effect=[ConnectionResetError(), {"slug": "x"}]):
+                self.assertEqual(a_and_w.fetch("x"), {"slug": "x"})
+            with mock.patch.object(a_and_w, "http_json", side_effect=ConnectionResetError()) as requests:
+                with self.assertRaises(ConnectionResetError):
+                    a_and_w.fetch("x")
+                self.assertEqual(requests.call_count, a_and_w.ATTEMPTS)
+        for reply in ({"": []}, {"": {"Burgers": {"items": []}}}):
+            with aw_responses(reply), self.assertRaises(CatalogError):
+                a_and_w.build()
+        with mock.patch.object(a_and_w, "http_json", side_effect=json.JSONDecodeError("bad", "<html>", 0)):
+            with self.assertRaises(CatalogError):
+                a_and_w.build()
+
 
 class StoreAndServerTests(unittest.TestCase):
     def setUp(self):
@@ -188,6 +300,21 @@ class StoreAndServerTests(unittest.TestCase):
             self.store.upload(SOURCES["dairy-queen"], b"<html></html>")
         self.assertIsNotNone(self.store.read_catalog("dairy-queen-ca"))
         self.assertIn("No Dairy Queen", self.store.status()["dairy-queen"]["lastError"])
+
+    def test_a_and_w_search_finds_the_size_asked_for(self):
+        with aw_responses(aw_site()):
+            self.assertEqual(self.store.refresh(SOURCES["a-and-w"])["foodCount"], 20)
+        finder = FoodFinder(self.store, mock.Mock(saved_foods=lambda: []))
+        for query, expected in {
+            "star burger": "Star Burger", "a&w lettuce wrapped star burger": "Star Burger (lettuce-wrapped)",
+            "small fizz": "A&W Fizz (Small)", "large fizz": "A&W Fizz (Regular)", "a and w regular fizz": "A&W Fizz (Regular)",
+            "medium mocha": "Mocha (Regular)", "large mocha": "Mocha (Large)", "large zero": "Zero (20oz)",
+            "small zero": "Zero (12oz)", "ham and melt": "Ham & Melt", "juice box": "Juice Box (Kids' Pack)",
+            "coke": "Coke (Small)", "coca cola": "Coke (Small)", "large latte": "Latte (Large)",
+            "large latte 2% milk": "Latte (Large)", "oat milk latte": "Latte (Large - Oat Beverage)",
+        }.items():
+            with self.subTest(query=query):
+                self.assertEqual(finder.search(query, online=False)["foods"][0]["name"], expected)
 
     def serve(self, **env):
         from calorify_server.server import Config, make_handler
