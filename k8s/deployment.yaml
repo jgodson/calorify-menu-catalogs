@@ -1,5 +1,5 @@
 # kube-manager "manifests" deployment. Placeholders ({{...}}) are filled in by kube-manager;
-# other hosts can replace them by hand. API_TOKEN (and optional UPLOAD_TOKEN, READ_TOKEN) come from the deploy
+# other hosts can replace them by hand. The optional UPLOAD_TOKEN and READ_TOKEN come from the deploy
 # target's secrets and TIMEZONE from its environment variables, never from this repository.
 apiVersion: apps/v1
 kind: Deployment
@@ -43,19 +43,12 @@ spec:
               value: "8080"
             - name: REFRESH_INTERVAL_HOURS
               value: "168"
-            - name: PUBLIC_BASE_URL
-              value: "https://{{HOSTNAME}}"
             - name: TIMEZONE # UTC when missing
               valueFrom:
                 configMapKeyRef:
                   name: "{{CONFIGMAP_NAME}}"
                   key: TIMEZONE
                   optional: true
-            - name: API_TOKEN
-              valueFrom:
-                secretKeyRef:
-                  name: "{{SECRET_NAME}}"
-                  key: API_TOKEN
             - name: UPLOAD_TOKEN
               valueFrom:
                 secretKeyRef:

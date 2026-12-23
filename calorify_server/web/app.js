@@ -570,25 +570,182 @@ async function foodsPage() {
   show();
   return [
     h("div", { class: "bar" }, h("h1", {}, "Your foods"), h("button", { class: "button main", onclick: () => editFood(null) }, "New food")),
-    h("div", { class: "stack" }, foods.length > 6 ? filter : null, h("section", { class: "card meal" }, list),
-      h("div", { class: "actions" }, h("a", { class: "button", href: "/menus" }, "Restaurant menus"),
-        h("button", { class: "button", onclick: () => attempt(null, async () => { await api("POST", "/api/logout"); showLogin(); }) }, "Sign out"))),
+    h("div", { class: "stack" }, foods.length > 6 ? filter : null, h("section", { class: "card meal" }, list)),
   ];
 }
 
-function showLogin() {
-  drawing++;
+// MARK: Restaurant menus
+
+const jobs = {};  // source -> { text, error, busy }: uploads keep running while pages are redrawn
+const jobLine = (key) => h("p", { class: jobs[key]?.error ? "error" : "job", id: `job-${key}`, role: "status" }, jobs[key]?.text || "");
+function setJob(key, job) {
+  jobs[key] = job;
+  $(`job-${key}`)?.replaceWith(jobLine(key));
+  document.querySelectorAll(`[data-source="${key}"]`).forEach((control) => { control.disabled = Boolean(job.busy); });
+}
+
+/** Uploads one file. Each restaurant has its own request and its own result, so several can run together. */
+function uploadMenu(source, file) {
+  if (jobs[source.source]?.busy) return;
+  setJob(source.source, { busy: true, text: "Uploading…" });
+  const finish = (job) => { setJob(source.source, job); if (location.hash === "#/menus") draw(); };
+  const request = new XMLHttpRequest();
+  request.open("POST", `/api/sources/${source.source}/upload`);
+  request.upload.onprogress = ({ loaded, total }) => {
+    setJob(source.source, { busy: true, text: loaded < total ? `Uploading… ${Math.floor(loaded / total * 100)}%` : "Reading the menu…" });
+  };
+  request.onerror = () => finish({ error: true, text: "Can't reach the server. Try that file again." });
+  request.onload = () => {
+    let reply = {};
+    try { reply = JSON.parse(request.responseText); } catch { /* not from this server */ }
+    if (request.status === 401) { finish({}); return showLogin(); }
+    if (request.status !== 200) return finish({ error: true, text: reply.error || `The upload failed (${request.status}).` });
+    const before = source.foodCount || 0, fewer = reply.foodCount < before * 0.8;
+    finish({ error: fewer, text: `Updated: ${whole(reply.foodCount)} foods${before && before !== reply.foodCount ? `, was ${whole(before)}` : ""}.${fewer ? " Part of the menu may be missing from that file." : ""}` });
+  };
+  request.send(file);
+}
+
+/** Works out which restaurant each file is for from its type. */
+function sortFiles(files, sources) {
+  const unknown = [], taken = new Set();
+  for (const file of files) {
+    const ending = `.${file.name.split(".").pop().toLowerCase()}`;
+    const source = sources.find((item) => item.kind === "upload" && item.accept.split(",").includes(ending));
+    if (!source || taken.has(source.source)) { unknown.push(file.name); continue; }
+    taken.add(source.source);
+    uploadMenu(source, file);
+  }
+  if (unknown.length) toast(`Not sure which restaurant ${unknown.join(", ")} is for. Use that restaurant's own button.`);
+}
+
+async function menusPage() {
+  const sources = await api("GET", "/api/status");
+  if (sources.some((source) => source.refreshing)) setTimeout(() => { if (location.hash === "#/menus") draw(); }, 3000);
+  const picker = (attributes, chosen) => {
+    const input = h("input", { type: "file", class: "file", ...attributes });
+    input.addEventListener("change", () => { chosen([...input.files]); input.value = ""; });
+    return input;
+  };
+  const drop = h("section", { class: "card drop" }, h("h2", {}, "Drop menu files here"),
+    h("p", { class: "soft" }, "Add several at once. Each goes to the right restaurant."),
+    h("label", { class: "button main" }, "Choose files", picker({ multiple: true }, (files) => sortFiles(files, sources))));
+  drop.addEventListener("dragover", (event) => { event.preventDefault(); drop.classList.add("over"); });
+  drop.addEventListener("dragleave", () => drop.classList.remove("over"));
+  drop.addEventListener("drop", (event) => { event.preventDefault(); drop.classList.remove("over"); sortFiles([...event.dataTransfer.files], sources); });
+  return [
+    h("div", { class: "bar" }, h("a", { class: "back", href: "#/settings" }, "‹ Settings"), h("h1", {}, "Restaurant menus"), h("span")),
+    h("div", { class: "stack" }, drop, h("div", { class: "columns" }, sources.map((source) => {
+      const key = source.source, busy = Boolean(jobs[key]?.busy);
+      return h("section", { class: "card" }, h("h2", {}, source.name),
+        h("p", { class: "soft" }, source.available ? `${whole(source.foodCount || 0)} foods · updated ${ago(source.updatedAt)}` : "No menu yet"),
+        source.lastError && !jobs[key]?.error ? h("p", { class: "error" }, `Last try failed: ${source.lastError}`) : null,
+        source.refreshing ? h("p", { class: "job", role: "status" }, "Downloading. This can take a few minutes.") : jobLine(key),
+        h("div", { class: "actions" }, source.kind === "upload"
+          ? h("label", { class: "button" }, source.available ? "Upload a new file" : "Upload a file", picker({ accept: source.accept, "data-source": key, disabled: busy }, ([file]) => file && uploadMenu(source, file)))
+          : h("button", { class: "button", disabled: source.refreshing, onclick: (event) => attempt(event.target, async () => { await api("POST", `/api/sources/${key}/refresh`); draw(); }) }, "Check for updates")),
+        h("details", { class: "more" }, h("summary", {}, source.kind === "upload" ? "How to get the file" : "Details"),
+          h("p", { class: "small" }, source.howTo),
+          source.notes.length ? h("ul", { class: "notes small soft" }, source.notes.map((note) => h("li", {}, note))) : null,
+          source.available ? h("p", { class: "small soft url" }, `${location.origin}${source.catalogPath}`) : null));
+    }))),
+  ];
+}
+// A file dropped beside the box would otherwise open in place of the page.
+for (const type of ["dragover", "drop"]) addEventListener(type, (event) => event.preventDefault());
+addEventListener("beforeunload", (event) => { if (Object.values(jobs).some((job) => job.busy)) event.preventDefault(); });
+
+// MARK: Settings, people, and devices
+
+function ago(time) {
+  if (!time) return "never";
+  const minutes = Math.round((Date.now() - new Date(time)) / 60_000), text = new Intl.RelativeTimeFormat("en-CA", { numeric: "auto" });
+  return minutes < 1 ? "just now" : minutes < 60 ? text.format(-minutes, "minute") : minutes < 1440 ? text.format(-Math.round(minutes / 60), "hour") : text.format(-Math.round(minutes / 1440), "day");
+}
+
+function showToken(title, token, advice) {
+  openDialog(title, "It's only shown now, so copy it before closing this.", (close) => {
+    const box = h("input", { readonly: true, value: token, "aria-label": "Token", autocomplete: "off", spellcheck: "false" });
+    const copy = h("button", { class: "button main" }, "Copy");
+    copy.addEventListener("click", async () => {
+      box.select();
+      try { await navigator.clipboard.writeText(token); copy.textContent = "Copied"; } catch { copy.textContent = "Press copy on your keyboard"; }
+    });
+    return h("div", { class: "form" }, field("Token", box), h("p", { class: "soft small" }, advice), h("div", { class: "actions" }, h("button", { class: "button", onclick: close }, "Done"), copy));
+  });
+}
+
+/** A dialog with one name in it. */
+function askName(title, subtitle, label, value, action, run, extra) {
+  openDialog(title, subtitle, (close) => {
+    const input = h("input", { required: true, maxlength: 40, value, autocomplete: "off" }), problem = h("p", { class: "error", role: "alert" }), save = h("button", { class: "button main" }, action);
+    return h("form", {
+      onsubmit: (event) => { event.preventDefault(); attempt(save, async () => { const result = await run(input.value); close(); await draw(); result?.(); }, problem); },
+    }, field(label, input), extra, problem, h("div", { class: "actions" }, h("span"), save));
+  });
+}
+
+function addDevice(person) {
+  const [row, manage] = checkbox("Can add people and devices", false);
+  askName(`Add a device for ${person.name}`, "Give each app, agent or browser its own, so you can turn one off alone.", "What is it?", "", "Create token", async (label) => {
+    const { token } = await api("POST", `/api/people/${person.id}/tokens`, { label, manage: manage.checked });
+    return () => showToken(`Token for ${label}`, token, "Paste it where the app, agent or browser asks for a token.");
+  }, row);
+}
+
+async function settingsPage() {
+  const me = await api("GET", "/api/me");
+  const { people } = me.manage ? await api("GET", "/api/people") : { people: [] };
+  return [
+    h("div", { class: "bar" }, h("h1", {}, "Settings"), h("button", { class: "button", onclick: () => attempt(null, async () => { await api("POST", "/api/logout"); showLogin(); }) }, "Sign out")),
+    h("div", { class: "stack" },
+      h("a", { class: "card row-card", href: "#/menus" }, h("span", {}, h("b", {}, "Restaurant menus"), h("small", {}, "Update what restaurants serve")), "›"),
+      me.manage ? null : h("section", { class: "card" }, h("p", {}, `Signed in as ${me.name}.`), h("p", { class: "soft" }, "This sign-in can't manage people and devices.")),
+      people.map((person) => h("section", { class: "card meal" },
+        h("header", { "--fill": "var(--lilac)", "--on": "var(--lilac-ink)" }, person.name, h("button", { class: "link", onclick: () => askName("Change name", null, "Name", person.name, "Save", async (name) => { await api("PATCH", `/api/people/${person.id}`, { name }); }) }, "Rename")),
+        h("ul", { class: "rows" }, person.tokens.length ? person.tokens.map((token) => h("li", { class: "row plain" },
+          h("span", {}, token.label, " ", token.id === me.tokenId ? h("span", { class: "tag" }, "you're using this") : null, token.manage ? h("span", { class: "tag" }, "can manage") : null, h("small", {}, token.lastUsedAt ? `Used ${ago(token.lastUsedAt)}` : "Not used yet")),
+          h("button", { class: "link", onclick: () => {
+            if (!confirm(`Turn off ${token.label}? It loses access right away.${token.id === me.tokenId ? " You'll be signed out here." : ""}`)) return;
+            attempt(null, async () => { await api("DELETE", `/api/tokens/${token.id}`); draw(); });
+          } }, "Turn off"))) : h("li", {}, h("p", { class: "soft empty-day" }, "No devices yet."))),
+        h("div", { class: "foot" }, h("button", { class: "button", onclick: () => addDevice(person) }, "Add a device")))),
+      me.manage ? h("div", {}, h("button", { class: "button main", onclick: () => askName("Add a person", "They get their own log, weight and targets. Saved foods and menus are shared.", "Name", "", "Add", async (name) => { await api("POST", "/api/people", { name }); }) }, "Add a person")) : null),
+  ];
+}
+
+async function showLogin() {
+  const mine = ++drawing;
   document.querySelectorAll("dialog").forEach((dialog) => dialog.close());
   $("top").hidden = true;
-  if (document.querySelector(".login")) return;
+  if (document.querySelector(".login form")) return;
+  if ((await api("GET", "/api/setup").catch(() => ({}))).needed) return showSetup();
+  if (mine !== drawing) return;
   const token = h("input", { type: "password", required: true, autocomplete: "current-password" }), problem = h("p", { class: "error", role: "alert" }), button = h("button", { class: "button main" }, "Sign in");
   $("main").replaceChildren(h("section", { class: "card login" }, h("form", {
     onsubmit: (event) => {
       event.preventDefault();
       attempt(button, async () => { await api("POST", "/api/login", { token: token.value }); $("main").replaceChildren(); await draw(); }, problem);
     },
-  }, h("div", {}, h("h1", {}, "Calorify"), h("p", { class: "soft" }, "Enter the server's API token. This browser will stay signed in.")), field("API token", token), problem, button)));
+  }, h("div", {}, h("h1", {}, "Calorify"), h("p", { class: "soft" }, "Enter a token from this server. This browser will stay signed in.")), field("Token", token), problem, button)));
   token.focus();
+}
+
+function showSetup() {
+  const code = h("input", { required: true, autocomplete: "off", spellcheck: "false" }), name = h("input", { required: true, maxlength: 40, autocomplete: "given-name" });
+  const problem = h("p", { class: "error", role: "alert" }), button = h("button", { class: "button main" }, "Set up");
+  $("main").replaceChildren(h("section", { class: "card login" }, h("form", {
+    onsubmit: (event) => {
+      event.preventDefault();
+      attempt(button, async () => {
+        const { token } = await api("POST", "/api/setup", { code: code.value, name: name.value });
+        $("main").replaceChildren();
+        await draw();
+        showToken("You're set up", token, "Save it in your password manager. It's your way back in, here or on another browser. Add devices in Settings.");
+      }, problem);
+    },
+  }, h("div", {}, h("h1", {}, "Set up Calorify"), h("p", { class: "soft" }, "The setup code is in the server's log.")), field("Setup code", code), field("Your name", name), problem, button)));
+  code.focus();
 }
 
 /** Loads and shows the current page. While it loads, the old one stays put. */
@@ -597,13 +754,13 @@ async function draw(moved = false) {
   const mine = ++drawing, [, page = "today", detail] = location.hash.split("/");
   try {
     if (!Object.keys(nutrients).length) nutrients = await api("GET", "/api/nutrients");
-    const content = await (page === "trends" ? trendsPage() : page === "foods" ? foodsPage() : todayPage(detail));
+    const content = await (page === "trends" ? trendsPage() : page === "foods" ? foodsPage() : page === "settings" ? settingsPage() : page === "menus" ? menusPage() : todayPage(detail));
     if (mine !== drawing) return;
     // Opened details stay open when the page refreshes itself.
     const open = moved ? [] : [...$("main").querySelectorAll("details")].map((item) => item.open);
     hideTip();
     $("top").hidden = false;
-    document.querySelectorAll("[data-page]").forEach((link) => link.dataset.page === (["trends", "foods"].includes(page) ? page : "today") ? link.setAttribute("aria-current", "page") : link.removeAttribute("aria-current"));
+    document.querySelectorAll("[data-page]").forEach((link) => link.dataset.page === (page === "menus" ? "settings" : ["trends", "foods", "settings"].includes(page) ? page : "today") ? link.setAttribute("aria-current", "page") : link.removeAttribute("aria-current"));
     $("main").replaceChildren(...content);
     [...$("main").querySelectorAll("details")].forEach((item, index) => { item.open = Boolean(open[index]); });
     if (moved) scrollTo(0, 0);

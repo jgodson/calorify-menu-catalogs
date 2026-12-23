@@ -17,6 +17,7 @@ from pathlib import Path
 from unittest import mock
 
 from calorify_server import foods as foods_module
+from calorify_server.access import Access
 from calorify_server.foods import FoodFinder, off_food
 from calorify_server.journal import Journal
 from calorify_server.mcp import CURRENT_VERSION, MCPServer
@@ -42,7 +43,7 @@ class LogTestCase(unittest.TestCase):
         self.folder = Path(temp.name)
         self.store = Store(self.folder)
         write_atomic(self.store.catalog_path("tim-hortons-ca"), json.dumps(MENU).encode())
-        self.journal = Journal(self.folder / "foodlog.db", "America/Denver")
+        self.journal = Journal(self.folder / "calorify.db", "America/Denver")
         self.addCleanup(self.journal.close)
         self.finder = FoodFinder(self.store, self.journal)
         # No test may reach the internet.
@@ -178,7 +179,7 @@ class JournalTests(LogTestCase):
 
     def test_the_log_survives_a_restart_and_refuses_a_newer_file(self):
         self.log({"name": "Soup", "calories": 150})
-        reopened = Journal(self.folder / "foodlog.db", "America/Denver")
+        reopened = Journal(self.folder / "calorify.db", "America/Denver")
         self.assertEqual(reopened.full_day()["eaten"]["calories"], 150)
         reopened.close()
         other = self.folder / "newer.db"
@@ -187,6 +188,104 @@ class JournalTests(LogTestCase):
         db.close()
         with self.assertRaises(RuntimeError):
             Journal(other)
+
+
+class PhoneSyncTests(LogTestCase):
+    def entry(self, **changes):
+        return {"id": "health:app|2026-12-21", "day": "2026-12-21", "logged_at": "2026-12-21T19:00:00Z", "meal": "snack",
+                "name": "Diary Daily Nutrition", "portion": "1 serving", "calories": 1800, "nutrients": {"protein": 90},
+                "source": "Apple Health", **changes}
+
+    def weight(self, **changes):
+        return {"id": "weight:1", "measured_at": "2026-12-22T05:30:00Z", "kg": 80.25, "source": "Scale", **changes}
+
+    def test_records_are_copied_once_and_follow_the_phone(self):
+        for calories in (1800, 1800, 1950):
+            result = self.journal.sync({"entries": [self.entry(calories=calories)], "weights": [self.weight()]})
+            self.assertEqual((result["saved"], result["skipped"]), (2, []))
+        day = self.journal.full_day("2026-12-21")
+        self.assertEqual((day["entryCount"], day["eaten"]["calories"], day["eaten"]["nutrients"]), (1, 1950, {"protein": 90}))
+        # 05:30 UTC is still the evening before in the log's time zone.
+        self.assertEqual([(w["day"], w["kg"]) for w in self.journal.weights("2026-12-01", "2026-12-31")], [("2026-12-21", 80.25)])
+        self.journal.sync({"deleted": {"entries": [self.entry()["id"]], "weights": ["weight:1"]}})
+        self.assertEqual(self.journal.full_day("2026-12-21")["entryCount"], 0)
+        self.assertEqual(self.journal.weights("2026-12-01", "2026-12-31"), [])
+
+    def test_an_entry_deleted_here_stays_deleted_until_it_is_restored(self):
+        self.journal.sync({"entries": [self.entry()]})
+        entry_id = self.journal.entries("2026-12-21")[0]["id"]
+        self.journal.delete_entry(entry_id)
+        self.journal.sync({"entries": [self.entry(calories=2100)]})
+        self.assertEqual(self.journal.entries("2026-12-21"), [])
+        self.assertEqual(self.journal.restore_entry(entry_id)["day"]["eaten"]["calories"], 2100)
+
+    def test_the_phone_only_touches_its_own_records(self):
+        logged = self.log({"name": "Soup", "calories": 150}, day="2026-12-21", meal="lunch")["logged"][0]["id"]
+        self.journal.log_weight(81, day="2026-12-21")
+        self.journal.sync({"entries": [self.entry()], "deleted": {"entries": [logged, "health:other"], "weights": ["x"]}})
+        self.assertEqual(self.journal.full_day("2026-12-21")["eaten"]["calories"], 1950)
+        self.assertEqual(len(self.journal.weights("2026-12-21", "2026-12-21")), 1)
+
+    def test_a_bad_record_is_named_and_does_not_hold_up_the_rest(self):
+        result = self.journal.sync({
+            "entries": [self.entry(), self.entry(id="a", calories=99_999), self.entry(id="b", nutrients={"fat": 1}),
+                        self.entry(id="c", logged_at="2026-12-21T19:00:00"), self.entry(id="d", day=None), "nonsense"],
+            "weights": [self.weight(), self.weight(id="e", kg=3), self.weight(id="f", measured_at=5)]})
+        self.assertEqual(result["saved"], 2)
+        self.assertEqual([item["id"] for item in result["skipped"]], ["a", "b", "c", "d", None, "e", "f"])
+        for body in ({"entries": {}}, {"deleted": [1]}, {"deleted": {"entries": [1]}}, {"weights": [{}] * 1001}):
+            with self.subTest(body=str(body)[:40]), self.assertRaises(LogError):
+                self.journal.sync(body)
+
+    def test_day_totals_are_not_offered_as_usual_foods(self):
+        with self.clock(2026, 12, 22, 9):
+            self.journal.sync({"entries": [self.entry(), self.entry(id="app:1", name="Toast", source="Calorify app")]})
+            self.assertEqual([food["name"] for food in self.journal.frequent_foods(5)], ["Toast"])
+
+
+class PeopleTests(LogTestCase):
+    def setUp(self):
+        super().setUp()
+        self.sam, self.alex = self.journal.for_person("sam"), self.journal.for_person("alex")
+
+    def test_each_person_sees_and_changes_only_their_own_log(self):
+        for journal, calories in ((self.sam, 300), (self.alex, 500)):
+            journal.log([{"name": "Soup", "calories": calories}], finder=self.finder)
+            journal.log_weight(calories / 5)
+            journal.set_targets({"calories": calories * 4})
+        for journal, calories in ((self.sam, 300), (self.alex, 500)):
+            day, history = journal.full_day(), journal.history("today")
+            self.assertEqual((day["eaten"]["calories"], day["remaining"], day["weight"]["kg"]),
+                             (calories, {"calories": calories * 3}, calories / 5))
+            self.assertEqual(([d["calories"] for d in history["days"]], [w["kg"] for w in history["weights"]]),
+                             ([calories], [calories / 5]))
+            self.assertEqual([food["calories"] for food in journal.frequent_foods(5)], [calories])
+        entry, weight = self.sam.entries(self.sam.day())[0]["id"], self.sam.full_day()["weight"]["id"]
+        for change in (lambda: self.alex.update_entry(entry, {"calories": 1}), lambda: self.alex.delete_entry(entry),
+                       lambda: self.alex.delete_weight(weight)):
+            with self.assertRaises(LogError):
+                change()
+        self.sam.delete_entry(entry)
+        with self.assertRaises(LogError):
+            self.alex.restore_entry(entry)
+
+    def test_a_repeat_by_someone_else_is_not_a_repeat(self):
+        for journal in (self.sam, self.alex):
+            self.assertEqual(journal.log([{"name": "Soup", "calories": 300}], finder=self.finder)["warnings"], [])
+
+    def test_the_same_phone_record_from_two_people_stays_apart(self):
+        record = {"id": "health:app|2026-12-21", "day": "2026-12-21", "logged_at": "2026-12-21T19:00:00Z", "meal": "snack", "name": "Total"}
+        weight = {"id": "weight:1", "measured_at": "2026-12-21T19:00:00Z"}
+        self.sam.sync({"entries": [{**record, "calories": 1800}], "weights": [{**weight, "kg": 80}]})
+        self.alex.sync({"entries": [{**record, "calories": 2200}], "weights": [{**weight, "kg": 60}]})
+        self.alex.sync({"deleted": {"entries": [record["id"]], "weights": [weight["id"]]}})
+        day = self.sam.full_day("2026-12-21")
+        self.assertEqual((day["eaten"]["calories"], day["weight"]["kg"]), (1800, 80))
+        self.assertEqual((self.alex.full_day("2026-12-21")["entryCount"], self.alex.full_day("2026-12-21")["weight"]), (0, None))
+
+    def test_saved_foods_are_shared(self):
+        ref = self.sam.save_food(BAR)["ref"]
+        self.assertEqual(self.finder.for_person(self.alex).search("oat bar")["foods"][0]["ref"], ref)
 
 
 class SearchTests(LogTestCase):
@@ -243,16 +342,19 @@ class SearchTests(LogTestCase):
 class ServerTests(LogTestCase):
     def setUp(self):
         super().setUp()
-        with mock.patch.dict(os.environ, {"API_TOKEN": "secret-token", "UPLOAD_TOKEN": "", "READ_TOKEN": "", "DATA_DIR": str(self.folder)}):
+        with mock.patch.dict(os.environ, {"UPLOAD_TOKEN": "", "READ_TOKEN": "", "DATA_DIR": str(self.folder)}):
             config = Config()
+        self.access = Access(self.journal)
+        self.token = self.access.set_up(self.access.setup_code, "Sam")
         mock.patch("builtins.print").start()
-        server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(self.store, config, self.journal))
+        server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(self.store, config, self.journal, self.access))
         threading.Thread(target=server.serve_forever, daemon=True).start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
         self.base = f"http://127.0.0.1:{server.server_port}"
 
-    def request(self, method, path, body=None, headers=None, token="secret-token"):
+    def request(self, method, path, body=None, headers=None, token=""):
+        token = self.token if token == "" else token
         data = None if body is None else body if isinstance(body, bytes) else json.dumps(body).encode()
         request = urllib.request.Request(self.base + path, data=data, method=method, headers={
             **({"Authorization": f"Bearer {token}"} if token else {}), **(headers or {})})
@@ -266,23 +368,72 @@ class ServerTests(LogTestCase):
                 return error.code, json.loads(raw) if raw else None, error.headers
 
     def test_every_food_log_route_needs_the_token(self):
-        for method, path in (("GET", "/api/day"), ("GET", "/api/foods?q=x"), ("POST", "/api/entries"), ("PUT", "/api/targets"),
-                             ("PATCH", "/api/entries/x"), ("DELETE", "/api/weights/x"), ("POST", "/mcp"), ("GET", "/mcp")):
+        for method, path in (("GET", "/api/day"), ("GET", "/api/foods?q=x"), ("POST", "/api/entries"), ("POST", "/api/sync"), ("PUT", "/api/targets"),
+                             ("PATCH", "/api/entries/x"), ("DELETE", "/api/weights/x"), ("POST", "/mcp"), ("GET", "/mcp"), ("GET", "/api/people"), ("GET", "/api/me")):
             with self.subTest(path=path, method=method):
                 self.assertEqual(self.request(method, path, token=None)[0], 401)
                 self.assertEqual(self.request(method, path, token="wrong")[0], 401)
 
     def test_signing_in_sets_a_cookie_that_works_and_hides_the_token(self):
         self.assertEqual(self.request("POST", "/api/login", {"token": "nope"}, token=None)[0], 401)
-        status, _, headers = self.request("POST", "/api/login", {"token": "secret-token"}, {"X-Forwarded-Proto": "https"}, None)
+        status, _, headers = self.request("POST", "/api/login", {"token": self.token}, {"X-Forwarded-Proto": "https"}, None)
         cookie = headers["Set-Cookie"]
         self.assertEqual(status, 200)
-        self.assertNotIn("secret-token", cookie)
+        self.assertNotIn(self.token, cookie)
         for flag in ("HttpOnly", "SameSite=Strict", "Secure"):
             self.assertIn(flag, cookie)
         cookie = {"Cookie": cookie.split(";")[0]}
         self.assertEqual(self.request("GET", "/api/day", headers=cookie, token=None)[0], 200)
         self.assertEqual(self.request("GET", "/api/day", headers={**cookie, "Origin": "https://evil.test"}, token=None)[0], 403)
+
+    def test_setting_up_needs_the_code_and_works_once(self):
+        journal = Journal(self.folder / "new.db", "America/Denver")
+        self.addCleanup(journal.close)
+        access = Access(journal)
+        with self.assertRaises(LogError):
+            access.set_up("guess", "Sam")
+        self.assertTrue(access.needs_setup())
+        token = access.set_up(access.setup_code, "Sam")
+        self.assertEqual((access.by_token(token).name, access.by_token(token).manage), ("Sam", True))
+        with self.assertRaises(LogError):
+            access.set_up(access.setup_code, "Alex")
+        self.assertEqual(self.request("GET", "/api/setup", token=None)[1], {"needed": False})
+        self.assertEqual(self.request("POST", "/api/setup", {"code": self.access.setup_code, "name": "Alex"}, token=None)[0], 422)
+
+    def test_devices_reach_their_own_log_cannot_make_tokens_and_can_be_turned_off(self):
+        alex = self.request("POST", "/api/people", {"name": "Alex"})[1]["id"]
+        self.assertEqual(self.request("POST", "/api/people", {"name": "alex"})[0], 422)
+        phone = self.request("POST", f"/api/people/{alex}/tokens", {"label": "Phone"})[1]["token"]
+        self.request("POST", "/api/entries", {"items": [{"name": "Soup", "calories": 300}]}, token=phone)
+        self.assertEqual(self.request("GET", "/api/day", token=phone)[1]["eaten"]["calories"], 300)
+        self.assertEqual(self.request("GET", "/api/day")[1]["entryCount"], 0)
+        for method, path in (("GET", "/api/people"), ("POST", "/api/people"), ("POST", f"/api/people/{alex}/tokens"),
+                             ("PATCH", f"/api/people/{alex}"), ("DELETE", "/api/tokens/x")):
+            with self.subTest(path=path):
+                self.assertEqual(self.request(method, path, {"name": "X", "label": "X", "manage": True}, token=phone)[0], 403)
+        cookie = self.request("POST", "/api/login", {"token": phone}, token=None)[2]["Set-Cookie"].split(";")[0]
+        listed = self.request("GET", "/api/people")[1]["people"][1]
+        self.assertEqual((listed["name"], listed["tokens"][0]["label"], listed["tokens"][0]["manage"]), ("Alex", "Phone", False))
+        self.assertNotIn(phone, json.dumps(listed))
+        self.assertEqual(self.request("DELETE", f"/api/tokens/{listed['tokens'][0]['id']}")[0], 200)
+        self.assertEqual(self.request("GET", "/api/day", token=phone)[0], 401)
+        self.assertEqual(self.request("GET", "/api/day", headers={"Cookie": cookie}, token=None)[0], 401)
+
+    def test_the_last_managing_token_stays_and_the_database_holds_no_tokens(self):
+        token_id = self.request("GET", "/api/me")[1]["tokenId"]
+        self.assertEqual(self.request("DELETE", f"/api/tokens/{token_id}")[0], 422)
+        new = self.access.recover("Sam")
+        self.assertEqual(self.request("DELETE", f"/api/tokens/{token_id}", token=new)[0], 200)
+        self.assertEqual(len(self.access.people()), 1)
+        self.assertNotIn(new, "\n".join(self.journal.db.iterdump()))
+
+    def test_agents_are_told_whose_log_it_is(self):
+        def instructions():
+            return self.rpc("initialize", {"protocolVersion": "2025-06-18"})[1]["result"]["instructions"]
+        self.assertIn("Sam's private food log", instructions())
+        self.assertNotIn("Saved foods are shared", instructions())
+        self.access.add_person("Alex")
+        self.assertIn("Saved foods are shared", instructions())
 
     def test_the_web_page_loads_signed_out_and_runs_nothing_inline(self):
         def fetch(path):
@@ -296,10 +447,10 @@ class ServerTests(LogTestCase):
                 self.assertTrue(fetch(path)[0])
 
     def test_pages_and_search_answer_while_a_menu_is_downloading(self):
-        with self.store.lock:  # held by the refresh for as long as its download takes
-            for path in ("/menus", "/api/foods?q=double", "/api/day"):
+        with self.store.source_locks["tim-hortons"]:  # held by the refresh for as long as its download takes
+            for path in ("/api/status", "/api/foods?q=double", "/api/day"):
                 with self.subTest(path=path):
-                    request = urllib.request.Request(self.base + path, headers={"Authorization": "Bearer secret-token"})
+                    request = urllib.request.Request(self.base + path, headers={"Authorization": f"Bearer {self.token}"})
                     with urllib.request.urlopen(request, timeout=3) as response:
                         self.assertEqual(response.status, 200)
 
@@ -312,6 +463,11 @@ class ServerTests(LogTestCase):
         self.assertEqual(self.request("POST", path + "/restore")[1]["day"]["entryCount"], 1)
         self.assertEqual(self.request("PUT", "/api/targets", {"calories": 2000})[1]["targets"], {"calories": 2000})
         self.assertEqual(self.request("GET", "/api/day")[1]["remaining"], {"calories": 1580})
+
+    def test_the_phone_syncs_through_the_api(self):
+        body = {"weights": [{"id": "weight:1", "measured_at": "2026-12-22T15:00:00Z", "kg": 80}]}
+        self.assertEqual(self.request("POST", "/api/sync", body)[:2], (200, {"saved": 1, "deleted": 0, "skipped": []}))
+        self.assertEqual(self.request("GET", "/api/day?day=2026-12-22")[1]["weight"]["kg"], 80)
 
     def test_problems_come_back_as_readable_errors(self):
         self.assertEqual(self.request("POST", "/api/entries", b"{")[0], 422)
@@ -371,7 +527,7 @@ class ServerTests(LogTestCase):
         self.assertIn("note", found)
 
     def test_unexpected_failures_do_not_leak_details(self):
-        server = MCPServer(self.journal, self.finder)
+        server = MCPServer(self.journal, self.finder, "Sam")
         with mock.patch.object(self.journal, "full_day", side_effect=RuntimeError("private path")):
             result = server.call(server.tools["get_day"], {})
         self.assertTrue(result["isError"])

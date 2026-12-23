@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -220,15 +222,47 @@ class StoreAndServerTests(unittest.TestCase):
         status, _, _ = self.request(f"{base}/catalogs/dairy-queen-ca.catalog.json", headers={"If-None-Match": headers["ETag"]})
         self.assertEqual(status, 304)
 
-        status, _, page = self.request(f"{base}/menus")
-        self.assertEqual(status, 200)
-        self.assertIn(b"Dairy Queen (Canada)", page)
+        listed = {item["source"]: item for item in json.loads(self.request(f"{base}/api/status")[2])}
+        self.assertEqual((listed["dairy-queen"]["foodCount"], listed["dairy-queen"]["available"]), (2, True))
+
+    def test_uploads_run_side_by_side_while_another_menu_downloads(self):
+        started, finish = threading.Event(), threading.Event()
+        self.addCleanup(finish.set)
+
+        def download():
+            started.set()
+            finish.wait(10)
+            raise CatalogError("The download stopped.")
+        base, auth = self.serve(UPLOAD_TOKEN="upload-secret"), {"Authorization": "Bearer upload-secret"}
+        slow = dataclasses.replace(SOURCES["tim-hortons"], fetch=download)
+        with mock.patch.dict(SOURCES, {"tim-hortons": slow}):
+            for _ in range(2):  # asking again while it runs changes nothing
+                self.assertEqual(self.request(f"{base}/api/sources/tim-hortons/refresh", b"", auth, "POST")[0], 202)
+            self.assertTrue(started.wait(5))
+            results = {}
+            uploads = [threading.Thread(target=lambda key=key, data=data: results.update(
+                {key: self.request(f"{base}/api/sources/{key}/upload", data, auth, "POST")[0]}))
+                for key, data in (("dairy-queen", DQ_PAGE), ("mcdonalds", mcd_har()))]
+            for upload in uploads:
+                upload.start()
+            for upload in uploads:
+                upload.join(5)
+            self.assertEqual(results, {"dairy-queen": 200, "mcdonalds": 200})
+            self.assertEqual(self.store.refreshing, {"tim-hortons"})
+            finish.set()
+            for _ in range(100):
+                if not self.store.refreshing:
+                    break
+                time.sleep(0.02)
+        status = self.store.status()
+        self.assertEqual((status["dairy-queen"]["foodCount"], status["mcdonalds"]["foodCount"]), (2, 3))
+        self.assertEqual(status["tim-hortons"]["lastError"], "The download stopped.")
 
     def test_uploads_are_disabled_without_a_token_and_read_token_is_enforced(self):
         base = self.serve(UPLOAD_TOKEN="", READ_TOKEN="read-secret")
         status, _, _ = self.request(f"{base}/api/sources/dairy-queen/upload", DQ_PAGE,
                                     {"Authorization": "Bearer anything"}, "POST")
-        self.assertEqual(status, 403)
+        self.assertEqual(status, 401)
         self.store.upload(SOURCES["dairy-queen"], DQ_PAGE)
         self.assertEqual(self.request(f"{base}/catalogs/dairy-queen-ca.catalog.json")[0], 401)
         self.assertEqual(self.request(f"{base}/catalogs/dairy-queen-ca.catalog.json?token=read-secret")[0], 200)
