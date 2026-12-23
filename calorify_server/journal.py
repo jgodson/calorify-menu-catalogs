@@ -26,6 +26,8 @@ from .nutrition import (MAX_CALORIES, NUTRIENTS, UNITS, LogError, check_label, c
 MEALS = ["breakfast", "lunch", "dinner", "snack"]
 TARGETS = ["calories", *NUTRIENTS]
 MAX_SYNC_RECORDS = 1000
+# Records made here, rather than on the phone, sync under this prefix and their own id.
+SERVER_ID = "server:"
 
 # Each item upgrades the database by one version (PRAGMA user_version).
 MIGRATIONS = ["""
@@ -56,11 +58,59 @@ CREATE TABLE weights (
 );
 CREATE INDEX weights_day ON weights (person, day);
 CREATE TABLE targets (person TEXT NOT NULL, day TEXT NOT NULL, amounts TEXT NOT NULL, PRIMARY KEY (person, day));
+""", """
+CREATE TABLE agents (person TEXT PRIMARY KEY REFERENCES people (id), url TEXT NOT NULL, key TEXT, model TEXT NOT NULL);
+CREATE TABLE turns (
+    person TEXT NOT NULL, id TEXT NOT NULL, text TEXT NOT NULL, photo_type TEXT, photo BLOB, state TEXT NOT NULL,
+    reply TEXT, error TEXT, logged TEXT NOT NULL DEFAULT '[]', created_at TEXT NOT NULL, finished_at TEXT,
+    PRIMARY KEY (person, id)
+);
+""", """
+-- The latest change to each record, in order, so a phone can ask for what it hasn't seen.
+CREATE TABLE changes (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT, person TEXT NOT NULL, kind TEXT NOT NULL, record TEXT NOT NULL,
+    UNIQUE (person, kind, record)
+);
+CREATE INDEX changes_order ON changes (person, seq);
+INSERT INTO changes (person, kind, record) SELECT person, 'entries', COALESCE(external_id, 'server:' || id) FROM entries;
+INSERT INTO changes (person, kind, record) SELECT person, 'weights', COALESCE(external_id, 'server:' || id) FROM weights;
+CREATE TRIGGER entries_insert_change AFTER INSERT ON entries BEGIN
+    DELETE FROM changes WHERE person = NEW.person AND kind = 'entries' AND record = COALESCE(NEW.external_id, 'server:' || NEW.id);
+    INSERT INTO changes (person, kind, record) VALUES (NEW.person, 'entries', COALESCE(NEW.external_id, 'server:' || NEW.id));
+END;
+CREATE TRIGGER entries_update_change AFTER UPDATE ON entries BEGIN
+    DELETE FROM changes WHERE person = NEW.person AND kind = 'entries' AND record = COALESCE(NEW.external_id, 'server:' || NEW.id);
+    INSERT INTO changes (person, kind, record) VALUES (NEW.person, 'entries', COALESCE(NEW.external_id, 'server:' || NEW.id));
+END;
+CREATE TRIGGER entries_delete_change AFTER DELETE ON entries BEGIN
+    DELETE FROM changes WHERE person = OLD.person AND kind = 'entries' AND record = COALESCE(OLD.external_id, 'server:' || OLD.id);
+    INSERT INTO changes (person, kind, record) VALUES (OLD.person, 'entries', COALESCE(OLD.external_id, 'server:' || OLD.id));
+END;
+CREATE TRIGGER weights_insert_change AFTER INSERT ON weights BEGIN
+    DELETE FROM changes WHERE person = NEW.person AND kind = 'weights' AND record = COALESCE(NEW.external_id, 'server:' || NEW.id);
+    INSERT INTO changes (person, kind, record) VALUES (NEW.person, 'weights', COALESCE(NEW.external_id, 'server:' || NEW.id));
+END;
+CREATE TRIGGER weights_update_change AFTER UPDATE ON weights BEGIN
+    DELETE FROM changes WHERE person = NEW.person AND kind = 'weights' AND record = COALESCE(NEW.external_id, 'server:' || NEW.id);
+    INSERT INTO changes (person, kind, record) VALUES (NEW.person, 'weights', COALESCE(NEW.external_id, 'server:' || NEW.id));
+END;
+CREATE TRIGGER weights_delete_change AFTER DELETE ON weights BEGIN
+    DELETE FROM changes WHERE person = OLD.person AND kind = 'weights' AND record = COALESCE(OLD.external_id, 'server:' || OLD.id);
+    INSERT INTO changes (person, kind, record) VALUES (OLD.person, 'weights', COALESCE(OLD.external_id, 'server:' || OLD.id));
+END;
+""", """
+-- Calories the phone adds to a day's budget: exercise entered in the app, and active energy if the person counts it.
+CREATE TABLE exercise (person TEXT NOT NULL, day TEXT NOT NULL, calories REAL NOT NULL, PRIMARY KEY (person, day));
 """]
 
 
 def utc_now() -> str:
     return dt.datetime.now(dt.timezone.utc).isoformat(timespec="milliseconds")
+
+
+def whole_seconds(moment: str) -> str:
+    """A saved time as the phone writes them, like 2026-12-22T18:30:00Z."""
+    return dt.datetime.fromisoformat(moment).astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def text(value: object, name: str, maximum: int = 200, required: bool = False) -> str | None:
@@ -355,6 +405,8 @@ class Journal:
         with self.write() as db:
             before = self.entry(entry_id)
             row = self.rows("SELECT * FROM entries WHERE person = ? AND id = ?", self.person, entry_id)[0]
+            if (row["external_id"] or "").startswith("health:"):
+                raise LogError("This is a day's total from Apple Health, so change it in the app it came from. Deleting it here works.")
             values: dict = {}
             calories, nutrients = row["calories"], json.loads(row["nutrients"])
             if "quantity" in changes or "unit" in changes:
@@ -493,7 +545,7 @@ class Journal:
     # MARK: Phone sync
 
     def sync(self, body: dict) -> dict:
-        """Copies records from the phone, which owns them. Sending the same record again changes nothing.
+        """Takes the phone's changes. Sending the same record again changes nothing.
 
         A record the server can't accept is skipped and named, so it never holds up the rest. An entry
         deleted here stays deleted, even when the phone sends a newer copy of it.
@@ -505,6 +557,9 @@ class Journal:
         if not all(isinstance(items, list) and len(items) <= MAX_SYNC_RECORDS for items in lists):
             raise LogError(f"entries, weights, deleted.entries and deleted.weights must be lists of up to {MAX_SYNC_RECORDS}.")
         entries, weights, gone_entries, gone_weights = lists
+        exercise = body.get("exercise", [])
+        if not isinstance(exercise, list) or len(exercise) > MAX_SYNC_RECORDS:
+            raise LogError(f"exercise must be a list of up to {MAX_SYNC_RECORDS} days.")
         if not all(isinstance(item, str) for item in [*gone_entries, *gone_weights]):
             raise LogError("Deleted records are named by id.")
 
@@ -512,7 +567,13 @@ class Journal:
         with self.write() as db:
             for table, gone in (("entries", gone_entries), ("weights", gone_weights)):
                 db.executemany(f"DELETE FROM {table} WHERE person = ? AND external_id = ?",
-                               [(self.person, external_id) for external_id in gone])
+                               [(self.person, record) for record in gone if not record.startswith(SERVER_ID)])
+                # Foods logged here can still be put back after the phone deletes them.
+                remove = "UPDATE entries SET deleted_at = ?" if table == "entries" else "DELETE FROM weights"
+                keep = " AND deleted_at IS NULL" if table == "entries" else ""
+                db.executemany(f"{remove} WHERE person = ? AND id = ?{keep}",
+                               [((utc_now(),) if table == "entries" else ()) + (self.person, record.removeprefix(SERVER_ID))
+                                for record in gone if record.startswith(SERVER_ID)])
             for table, items, read in (("entries", entries, self._phone_entry), ("weights", weights, self._phone_weight)):
                 for item in items:
                     try:
@@ -520,12 +581,92 @@ class Journal:
                     except LogError as error:
                         skipped.append({"id": item.get("id") if isinstance(item, dict) else None, "reason": str(error)})
                         continue
+                    if row["external_id"].startswith(SERVER_ID):
+                        saved += self._change_from_phone(table, row)
+                        continue
                     changes = ", ".join(f"{key} = excluded.{key}" for key in row if key != "external_id")
                     row = {"id": uuid.uuid4().hex[:12], "person": self.person, "created_at": utc_now(), **row}
                     db.execute(f"INSERT INTO {table} ({', '.join(row)}) VALUES ({', '.join('?' * len(row))}) "
                                f"ON CONFLICT (person, external_id) DO UPDATE SET {changes}", list(row.values()))
                     saved += 1
+            for item in exercise:
+                try:
+                    if not isinstance(item, dict) or not item.get("day"):
+                        raise LogError("Each exercise total needs its day.")
+                    day, calories = self.day(item["day"]), number(item.get("calories"), "calories", maximum=MAX_CALORIES)
+                except LogError as error:
+                    skipped.append({"id": item.get("day") if isinstance(item, dict) else None, "reason": str(error)})
+                    continue
+                # The day's whole total, so 0 means there's none any more.
+                db.execute("DELETE FROM exercise WHERE person = ? AND day = ?", (self.person, day))
+                if calories:
+                    db.execute("INSERT INTO exercise (person, day, calories) VALUES (?, ?, ?)", (self.person, day, calories))
+                saved += 1
         return {"saved": saved, "deleted": len(gone_entries) + len(gone_weights), "skipped": skipped}
+
+    def _change_from_phone(self, table: str, row: dict) -> int:
+        """Applies the phone's edit to a food logged here, keeping what the phone doesn't know, such as its source."""
+        rows = self.rows(f"SELECT * FROM {table} WHERE person = ? AND id = ?", self.person,
+                         row["external_id"].removeprefix(SERVER_ID))
+        if table != "entries" or not rows or rows[0]["deleted_at"]:
+            return 0
+        before = rows[0]
+        changed = {key: row[key] for key in ("day", "meal", "name", "brand") if row[key] != before[key]}
+        if whole_seconds(row["logged_at"]) != whole_seconds(before["logged_at"]):
+            changed["logged_at"] = row["logged_at"]
+        if abs(row["calories"] - before["calories"]) > 0.001:
+            changed["calories"] = row["calories"]
+        if json.loads(row["nutrients"]) != {key: round(value, 3) for key, value in json.loads(before["nutrients"]).items()}:
+            changed["nutrients"] = row["nutrients"]
+        if changed:
+            changed["updated_at"] = utc_now()
+            self.db.execute(f"UPDATE entries SET {', '.join(f'{key} = ?' for key in changed)} WHERE id = ?",
+                            [*changed.values(), before["id"]])
+        return 1
+
+    def changes(self, since: object = 0, full: bool = False, limit: int = 500) -> dict:
+        """What changed after a point in time, for the phone. From 0, it's everything there is.
+
+        `from` is 0 when the phone's place is no longer known, as after restoring a backup: it then starts over,
+        asking for the later pages with `full`. A full copy leaves out records the phone itself removed, since an
+        Apple Health total can return under the same id.
+        """
+        if not re.fullmatch(r"\d{1,15}", str(since)):
+            raise LogError("since must be the cursor from the last sync, or 0.")
+        since = int(since)
+        with self.lock:
+            newest = self.rows("SELECT seq FROM sqlite_sequence WHERE name = 'changes'")
+            if since > (newest[0]["seq"] if newest else 0):
+                since = 0
+            full = full or since == 0
+            found = self.rows("SELECT * FROM changes WHERE person = ? AND seq > ? ORDER BY seq LIMIT ?",
+                              self.person, since, limit + 1)
+            page = found[:limit]
+            result: dict = {"entries": [], "weights": [], "deleted": {"entries": [], "weights": []}, "from": since,
+                            "cursor": page[-1]["seq"] if page else since, "more": len(found) > limit,
+                            "targets": self.targets(self.day()), "zone": self.zone.key}
+            for change in page:
+                kind, record = change["kind"], change["record"]
+                column, value = ("id", record.removeprefix(SERVER_ID)) if record.startswith(SERVER_ID) else ("external_id", record)
+                rows = self.rows(f"SELECT * FROM {kind} WHERE person = ? AND {column} = ?", self.person, value)
+                if not rows and full:
+                    continue
+                if not rows or (kind == "entries" and rows[0]["deleted_at"]):
+                    result["deleted"][kind].append(record)
+                else:
+                    result[kind].append({"id": record, **(self._entry_for_phone if kind == "entries" else self._weight_for_phone)(rows[0])})
+        return result
+
+    @staticmethod
+    def _entry_for_phone(row: sqlite3.Row) -> dict:
+        return {"day": row["day"], "logged_at": whole_seconds(row["logged_at"]), "meal": row["meal"], "name": row["name"],
+                "brand": row["brand"], "portion": row["serving_description"], "quantity": row["quantity"], "unit": row["unit"],
+                "servings": row["servings"], "calories": row["calories"], "nutrients": json.loads(row["nutrients"]),
+                "source": row["source"], "updated_at": whole_seconds(row["updated_at"])}
+
+    @staticmethod
+    def _weight_for_phone(row: sqlite3.Row) -> dict:
+        return {"measured_at": whole_seconds(row["measured_at"]), "kg": row["kg"], "source": row["source"]}
 
     @staticmethod
     def _instant(value: object, name: str) -> dt.datetime:
@@ -575,10 +716,16 @@ class Journal:
     def summary(self, day: str) -> dict:
         """Totals, targets, and what's left, without the entries."""
         entries, targets = self.entries(day), self.targets(day)
-        eaten = totals(entries)
-        remaining = {key: round(amount - (eaten["calories"] if key == "calories" else eaten["nutrients"].get(key, 0)), 1)
-                     for key, amount in targets.items()}
-        return {"day": day, "entryCount": len(entries), "eaten": eaten, "targets": targets, "remaining": remaining}
+        eaten, exercise = totals(entries), self.exercise(day, day).get(day, 0)
+        remaining = {key: round(amount + exercise - eaten["calories"] if key == "calories" else
+                                amount - eaten["nutrients"].get(key, 0), 1) for key, amount in targets.items()}
+        return {"day": day, "entryCount": len(entries), "eaten": eaten, "targets": targets, "exercise": exercise,
+                "remaining": remaining}
+
+    def exercise(self, first: str, last: str) -> dict[str, float]:
+        """Calories the phone added to each day's budget."""
+        return {row["day"]: round(row["calories"], 1) for row in self.rows(
+            "SELECT day, calories FROM exercise WHERE person = ? AND day BETWEEN ? AND ?", self.person, first, last)}
 
     def full_day(self, day: object = None) -> dict:
         day = self.day(day)
@@ -598,7 +745,9 @@ class Journal:
         for row in self.rows("SELECT day, calories, nutrients FROM entries WHERE person = ? AND day BETWEEN ? AND ? "
                              "AND deleted_at IS NULL", self.person, first, last):
             days.setdefault(row["day"], []).append({"calories": row["calories"], "nutrients": json.loads(row["nutrients"])})
-        logged = [{"day": day, **totals(items), "target": self.targets(day).get("calories")} for day, items in sorted(days.items())]
+        exercise = self.exercise(first, last)
+        logged = [{"day": day, **totals(items), "target": self.targets(day).get("calories"), "exercise": exercise.get(day, 0)}
+                  for day, items in sorted(days.items())]
         # Today is still being eaten, so it would drag the average down.
         complete = [day["calories"] for day in logged if day["day"] != self.day()]
         return {"from": first, "to": last, "days": logged, "weights": self.weights(first, last),

@@ -7,7 +7,8 @@ A small self-hosted food log. Tell your AI agent what you ate, and see your day 
 - **Food lookup**: your own foods first, then restaurant menus, common whole foods and Open Food Facts.
 - **Restaurant menus** under Settings: also served as catalogues the Calorify iPhone app can subscribe to.
 - **Several people**: each has their own log, weight and targets. Saved foods and menus are shared.
-- **Phone sync** at `/api/sync`: the Calorify iPhone app sends weight and nutrition from Apple Health, and foods logged in the app.
+- **Chat**: say what you ate on the web page, in the iPhone app or to Siri, and your own agent logs it.
+- **Phone sync** at `/api/sync`: the Calorify iPhone app and this server keep the same food log, weights and targets. The app also sends weight, nutrition and exercise calories from Apple Health.
 
 > **Personal use.** This repository contains code only. Menu data and your log stay on your own server and are never committed here. Run it on your home network or behind a VPN.
 
@@ -37,11 +38,23 @@ mcp_servers:
 
 The server tells the agent how to use its tools, so no extra prompt is needed. A token opens one person's log, so an agent that serves two people needs one connection for each. Reading a photo of a label needs a model that accepts images.
 
+## Chat
+
+The web page and the iPhone app can pass messages and photos to your agent. This works with any agent that has an OpenAI-style chat API (`/v1/chat/completions`) and is connected to this server's MCP endpoint, as above. The server itself has no AI in it.
+
+Under **Settings**, choose **Connect an agent** for a person, then enter the API's address, such as `https://agent.example.com/v1`, and its key. The agent logs food with its own Calorify token, so give it one made for that person.
+
+- Everyone with a token for that person can talk to the agent, so only give it tools you'd trust them all with. Food lookups and this server's tools are enough.
+- The agent's key is stored in `calorify.db` so the server can use it, and is never shown again.
+- Photos are deleted after a day and messages after 30 days. Both are sent to your agent and the model it uses.
+
 ## Connecting the iPhone app
 
-In Calorify, open **Settings → Your Server** and enter the server's address and a token made for the phone. The phone sends only what changed since the last sync, and catches up the next time it can reach the server.
+In Calorify, open **Settings → Your Server** and enter the server's address and a token made for the phone. Sync goes both ways: food logged by your agent or on the web page appears in the app, and food logged in the app appears here, along with weights, targets and later edits. Only changes are sent, and the app catches up the next time it can reach the server.
 
-The phone owns the records it sends: changing or deleting one there changes it here. Deleting one here keeps it deleted. Apps that write nutrition to Apple Health appear as one total per app per day, so log each food in one place or it counts twice.
+If the same food was changed in both places, a deletion wins, and otherwise the newest edit does. Totals from Apple Health can be deleted here but not edited, because the phone would put them back. Apps that write nutrition to Apple Health appear as one total per app per day, so log each food in one place or it counts twice.
+
+If the app adds exercise or Apple Health active energy to the calorie budget, those calories come along, so "calories left" is the same everywhere. That's switched on in the app, and only goes from the phone to the server.
 
 ## Restaurant menus
 
