@@ -70,7 +70,7 @@ The image runs as a non-root user and works with a read-only root filesystem (mo
 
 ### Kubernetes
 
-`k8s/` contains a Deployment, Service, Ingress, and PersistentVolumeClaim with `{{PLACEHOLDER}}` values in the style used by kube-manager "manifests" applications (`APP_NAME`, `NAMESPACE`, `IMAGE`, `HOSTNAME`, `SECRET_NAME`, `REGISTRY_SECRET_NAME`). Replace them by hand for other tooling, set the storage class and ingress class for your cluster, and provide `API_TOKEN` (and optionally `UPLOAD_TOKEN`, `READ_TOKEN` and `TIMEZONE`) through a Secret.
+`k8s/` contains a Deployment, Service, Ingress, and PersistentVolumeClaim with `{{PLACEHOLDER}}` values in the style used by kube-manager "manifests" applications (`APP_NAME`, `NAMESPACE`, `IMAGE`, `HOSTNAME`, `SECRET_NAME`, `CONFIGMAP_NAME`, `REGISTRY_SECRET_NAME`). Replace them by hand for other tooling, set the storage class and ingress class for your cluster, and provide `API_TOKEN` (and optionally `UPLOAD_TOKEN` and `READ_TOKEN`) through a Secret. `TIMEZONE` is optional and comes from a ConfigMap (the deploy target's environment variables in kube-manager).
 
 ### Backups
 
