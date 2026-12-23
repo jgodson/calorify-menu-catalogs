@@ -6,7 +6,7 @@ import json
 from dataclasses import dataclass
 from typing import Callable
 
-from . import dairy_queen, mcdonalds, subway, tim_hortons
+from . import a_and_w, dairy_queen, mcdonalds, subway, tim_hortons
 from .common import CatalogError
 
 
@@ -67,6 +67,14 @@ SOURCES: dict[str, Source] = {
         kind="fetch",
         how_to="Downloaded automatically from the data timhortons.ca loads its menu from.",
         fetch=tim_hortons.build,
+    ),
+    "a-and-w": Source(
+        key="a-and-w",
+        catalog_id=a_and_w.CATALOG_ID,
+        name=a_and_w.NAME,
+        kind="fetch",
+        how_to="Downloaded automatically from the data aw.ca loads its menu from.",
+        fetch=a_and_w.build,
     ),
     "mcdonalds": Source(
         key="mcdonalds",
