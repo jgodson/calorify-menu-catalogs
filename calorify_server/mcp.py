@@ -10,7 +10,7 @@ import json
 from typing import Callable
 
 from .foods import FoodFinder
-from .journal import MEALS, TARGETS, Journal
+from .journal import MEALS, SIZES, TARGETS, Journal
 from .nutrition import MAX_CALORIES, NUTRIENTS, UNITS, LogError
 
 CURRENT_VERSION = "2026-07-28"
@@ -37,6 +37,7 @@ Rules:
 - An entry with the source Apple Health is a whole day's total from their phone. It already counts towards the day, so \
 if they log something it may include, ask before counting it twice.
 - What's left already includes the day's exercise calories, which come from their phone. Never add them yourself.
+- Weights are stored in kg. When you mention one, use their unit, weightUnit in get_day.
 - After logging, reply briefly: what was logged with its calories, and the calories left today from the result."""
 SHARED_INSTRUCTIONS = """
 - Saved foods are shared with the other people on this server, so changing or removing one changes it for them too."""
@@ -173,6 +174,20 @@ def build_tools(journal: Journal, finder: FoodFinder) -> dict[str, Tool]:
              schema({key: {"type": ["number", "null"], "exclusiveMinimum": 0,
                            "description": "kcal" if key == "calories" else NUTRIENTS[key][1]} for key in TARGETS}),
              lambda args: {"targets": journal.set_targets(args)}, destructive=True, idempotent=True),
+        Tool("get_dashboard", "Show the dashboard",
+             "The metrics on the person's dashboard in the Calorify app and web page, in order, with each one's size, "
+             "and today's targets.",
+             schema({}), lambda args: {"dashboard": journal.dashboard(), "targets": journal.targets(journal.day())}, read_only=True),
+        Tool("set_dashboard", "Change the dashboard",
+             "Choose the metrics on the person's dashboard, in reading order. Only change it when the person asks. "
+             "Send the whole list: call get_dashboard first and change only what they asked for. hero is the one big card "
+             "at the top, featured is a large tile, and compact is a row in a list. Targets you include change from today on.",
+             schema({"metrics": {"type": "array", "minItems": 1, "maxItems": len(TARGETS), "items": schema({
+                         "nutrient": {"type": "string", "enum": TARGETS},
+                         "size": {"type": "string", "enum": SIZES}}, ["nutrient", "size"])},
+                     "targets": schema({key: {"type": ["number", "null"], "exclusiveMinimum": 0} for key in TARGETS})},
+                    ["metrics"]),
+             lambda args: journal.set_dashboard(args["metrics"], args.get("targets")), destructive=True, idempotent=True),
     ]
     return {tool.name: tool for tool in tools}
 

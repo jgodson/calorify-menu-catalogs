@@ -6,6 +6,14 @@ const MEALS = { breakfast: ["Breakfast", "sunflower"], lunch: ["Lunch", "mint"],
 const MACROS = [["protein", "Protein", "coral"], ["carbohydrate", "Carbs", "sunflower"], ["total_fat", "Fat", "sky"]];
 const UNITS = { serving: "servings", g: "g", ml: "mL", oz: "oz", fl_oz: "fl oz" };
 const LB = 2.20462262;
+// Dashboard sizes and each metric's colour, the same as the iPhone app's.
+const SIZES = { hero: "Hero", featured: "Featured", compact: "Compact" };
+const COLOURS = {
+  calories: "coral", protein: "mint", carbohydrate: "sunflower", total_fat: "sky", saturated_fat: "sky", trans_fat: "sky", fibre: "lime",
+  sodium: "pink", cholesterol: "pink", sugars: "lilac", sugar_alcohols: "lilac", potassium: "lilac", calcium: "lilac", iron: "lilac",
+  vitamin_a: "sunflower", vitamin_c: "sunflower", vitamin_d: "sunflower",
+};
+const reduceMotion = matchMedia("(prefers-reduced-motion: reduce)");
 
 let nutrients = {};       // id -> { label, unit }, from the server
 let drawing = 0;          // so a slow reply never replaces a newer page
@@ -31,6 +39,11 @@ const s = (tag, attributes, ...children) => make(SVG, tag, attributes, children)
 const whole = (value) => Math.round(value).toLocaleString("en-CA");
 const listOf = (words) => new Intl.ListFormat("en-CA", { type: "disjunction" }).format(words);
 const plain = (value) => Number(value.toFixed(2)).toLocaleString("en-CA");
+/** A metric's name, unit and colour. Calories aren't in the server's nutrient list. */
+const info = (id) => ({ ...(id === "calories" ? { label: "Calories", unit: "cal" } : nutrients[id] || { label: id, unit: "" }), colour: COLOURS[id] || "lilac" });
+/** An amount as the dashboard shows it: whole numbers once they're big enough to need no decimals. */
+const amountOf = (id, value) => (id === "calories" || value >= 100 ? whole(value) : plain(Math.round(value * 10) / 10));
+const withUnit = (id, value) => `${amountOf(id, value)} ${info(id).unit}`;
 const parseDay = (day) => { const [y, m, d] = day.split("-").map(Number); return new Date(y, m - 1, d); };
 const addDays = (day, count) => {
   const [y, m, d] = day.split("-").map(Number);
@@ -41,7 +54,15 @@ const store = {
   get(key) { try { return localStorage.getItem(key); } catch { return null; } },
   set(key, value) { try { localStorage.setItem(key, value); } catch { /* private browsing */ } },
 };
-const weightUnit = () => (store.get("weight-unit") === "lb" ? "lb" : "kg");
+// One setting for each person, shared with the app. Weights are always stored in kg.
+let unit = "kg";
+const weightUnit = () => unit;
+/** Reads a day, and the person's weight unit that comes with it. */
+const getDay = async (wanted) => {
+  const day = await api("GET", `/api/day${wanted ? `?day=${encodeURIComponent(wanted)}` : ""}`);
+  unit = day.weightUnit === "lb" ? "lb" : "kg";
+  return day;
+};
 const inUnit = (kg) => (weightUnit() === "lb" ? kg * LB : kg);
 const weightText = (kg) => `${inUnit(kg).toFixed(1)} ${weightUnit()}`;
 
@@ -186,7 +207,7 @@ const mealNow = () => {
   return hour >= 5 && hour < 11 ? "breakfast" : hour >= 11 && hour < 16 ? "lunch" : hour >= 16 && hour < 21 ? "dinner" : "snack";
 };
 
-function addFood(day) {
+function addFood(day, chosenMeal) {
   openDialog("Add food", null, (close) => {
     const body = h("div", { class: "form" });
     let searching = 0, timer;
@@ -228,7 +249,7 @@ function addFood(day) {
       const units = { serving: "servings", ...(food.serving.grams ? { g: "g", oz: "oz" } : {}), ...(food.serving.millilitres ? { ml: "mL", fl_oz: "fl oz" } : {}) };
       const unit = select(units, food.usualUnit in units ? food.usualUnit : "serving");
       if (unit.value !== food.usualUnit && food.usualUnit) quantity.value = 1;
-      const meal = mealSelect(mealNow());
+      const meal = mealSelect(chosenMeal || mealNow());
       const [estimateRow, estimate] = checkbox("I'm guessing the amount", false);
       const problem = h("p", { class: "error", role: "alert" });
       const log = h("button", { class: "button main" }, "Log it");
@@ -254,7 +275,7 @@ function addFood(day) {
     const showNew = (name) => {
       const [fields, read] = foodFields({ name });
       const quantity = numberInput({ value: 1, required: true });
-      const meal = mealSelect(mealNow());
+      const meal = mealSelect(chosenMeal || mealNow());
       const [saveRow, save] = checkbox("Keep this food for next time", true);
       const problem = h("p", { class: "error", role: "alert" });
       const log = h("button", { class: "button main" }, "Log it");
@@ -308,19 +329,136 @@ function editFood(food) {
   });
 }
 
-function editTargets(targets) {
-  openDialog("Daily targets", "Changes apply from today on. Leave one empty for no target.", (close) => {
-    const inputs = [["calories", "Calories"], ...MACROS.map(([id, label]) => [id, `${label} (g)`])]
-      .map(([id, label]) => [id, label, numberInput({ value: targets[id] ?? "" })]);
-    const problem = h("p", { class: "error", role: "alert" });
-    const save = h("button", { class: "button main" }, "Save");
+// MARK: Customizing the dashboard
+
+/** Lets rows be dragged into a new order with a mouse, finger or pen, or moved with the arrow keys on their grip. */
+function sortable(list, moved) {
+  // Rows that shift out of the way slide there, instead of jumping.
+  const slide = (change) => {
+    const rows = [...list.children], before = new Map(rows.map((row) => [row, row.getBoundingClientRect().top]));
+    change();
+    if (reduceMotion.matches) return;
+    for (const row of rows) {
+      const distance = before.get(row) - row.getBoundingClientRect().top;
+      if (distance && !row.classList.contains("dragging")) row.animate([{ transform: `translateY(${distance}px)` }, { transform: "none" }], { duration: 160, easing: "ease-out" });
+    }
+  };
+  // The neighbours move rather than the row itself, so it keeps the pointer and the keyboard focus.
+  const shift = (row, by) => {
+    if (!by) return;
+    slide(() => {
+      for (let count = by; count < 0; count++) row.after(row.previousElementSibling);
+      for (let count = by; count > 0; count--) row.before(row.nextElementSibling);
+    });
+  };
+  list.addEventListener("pointerdown", (event) => {
+    const grip = event.target.closest(".grip");
+    if (!grip || event.button > 0) return;
+    event.preventDefault();
+    const row = grip.closest("li"), scroller = list.closest("dialog");
+    grip.setPointerCapture(event.pointerId);
+    row.classList.add("dragging");
+    // The row follows the pointer from wherever it was picked up.
+    const grab = event.clientY - row.getBoundingClientRect().top;
+    let offset = 0;
+    const follow = (clientY) => {
+      const natural = row.getBoundingClientRect().top - offset;
+      offset = clientY - grab - natural;
+      row.style.translate = `0 ${offset}px`;
+    };
+    const move = ({ clientY }) => {
+      const box = scroller.getBoundingClientRect();
+      if (clientY < box.top + 48) scroller.scrollTop -= 10;
+      else if (clientY > box.bottom - 48) scroller.scrollTop += 10;
+      const others = [...list.children].filter((other) => other !== row);
+      const place = others.filter((other) => { const { top, height } = other.getBoundingClientRect(); return clientY > top + height / 2; }).length;
+      shift(row, place - [...list.children].indexOf(row));
+      follow(clientY);
+    };
+    const end = () => {
+      row.classList.remove("dragging");
+      row.style.translate = "";
+      if (offset && !reduceMotion.matches) row.animate([{ translate: `0 ${offset}px` }, { translate: "0 0" }], { duration: 160, easing: "ease-out" });
+      grip.removeEventListener("pointermove", move);
+      grip.removeEventListener("lostpointercapture", end);
+      moved(row);
+    };
+    grip.addEventListener("pointermove", move);
+    grip.addEventListener("lostpointercapture", end);
+  });
+  list.addEventListener("keydown", (event) => {
+    const grip = event.target.closest(".grip"), step = { ArrowUp: -1, ArrowDown: 1 }[event.key];
+    if (!grip || !step) return;
+    event.preventDefault();
+    const row = grip.closest("li");
+    if (!(step < 0 ? row.previousElementSibling : row.nextElementSibling)) return;
+    shift(row, step);
+    moved(row);
+  });
+}
+
+function customize(day) {
+  openDialog("Customize dashboard", "Drag to change the order. Hero is the big card at the top. Targets are optional and apply from today on.", (close) => {
+    const list = h("ol", { class: "metric-list" }), adding = h("div", { class: "add-metrics" }), said = h("p", { class: "visually-hidden", "aria-live": "polite" });
+    const problem = h("p", { class: "error", role: "alert" }), save = h("button", { class: "button main" }, "Save");
+    const chosen = () => [...list.children];
+
+    const refresh = () => {
+      const left = ["calories", ...Object.keys(nutrients)].filter((id) => !chosen().some((row) => row.dataset.nutrient === id));
+      adding.replaceChildren(...(left.length ? [h("h3", {}, "Add a metric"), h("div", { class: "chip-list" }, left.map((id) =>
+        h("button", { class: "button chip", type: "button", "--fill": `var(--${info(id).colour})`, "--on": `var(--${info(id).colour}-ink)`, onclick: () => {
+          const row = metricRow({ nutrient: id, size: chosen().length ? "featured" : "hero" }, day.targets[id]);
+          list.append(row);
+          refresh();
+          row.querySelector("select").focus();
+        } }, "+ ", info(id).label)))] : []));
+      save.disabled = !chosen().length;
+      list.dataset.empty = chosen().length ? "" : "Add at least one metric below.";
+    };
+
+    const metricRow = ({ nutrient, size }, target) => {
+      const { label, unit, colour } = info(nutrient);
+      const sizes = select(SIZES, size), amount = numberInput({ value: target ?? "", placeholder: "No target", "aria-label": `${label} target in ${unit}` });
+      sizes.setAttribute("aria-label", `${label} size`);
+      sizes.addEventListener("change", () => {
+        if (sizes.value !== "hero") return;
+        // Only one hero: the old one becomes featured.
+        for (const other of list.querySelectorAll("select")) if (other !== sizes && other.value === "hero") other.value = "featured";
+      });
+      const row = h("li", { "data-nutrient": nutrient, "--fill": `var(--${colour})`, "--on": `var(--${colour}-ink)` },
+        h("button", { class: "grip", type: "button", "aria-label": `Move ${label}`, title: "Drag, or use the arrow keys" }, h("span", { "aria-hidden": "true" }, "⠿")),
+        h("b", { class: "metric-name" }, label),
+        h("button", { class: "round small-round", type: "button", "aria-label": `Remove ${label}`, onclick: () => {
+          const next = row.nextElementSibling || row.previousElementSibling;
+          row.remove();
+          refresh();
+          (next?.querySelector(".grip") || save).focus();
+        } }, "✕"),
+        h("div", { class: "metric-fields" }, sizes, h("label", { class: "target" }, amount, h("span", { class: "soft" }, unit))));
+      return row;
+    };
+
+    list.append(...day.dashboard.map((metric) => metricRow(metric, day.targets[metric.nutrient])));
+    sortable(list, (row) => {
+      const place = chosen().indexOf(row) + 1;
+      said.textContent = `${info(row.dataset.nutrient).label} moved to position ${place} of ${chosen().length}.`;
+    });
+    refresh();
     return h("form", {
       onsubmit: (event) => {
         event.preventDefault();
-        const amounts = Object.fromEntries(inputs.map(([id, , input]) => [id, input.value === "" ? null : input.valueAsNumber]));
-        attempt(save, async () => { await api("PUT", "/api/targets", amounts); close(); draw(); }, problem);
+        problem.textContent = "";
+        const rows = chosen().map((row) => ({ row, nutrient: row.dataset.nutrient, size: row.querySelector("select").value, amount: row.querySelector("input") }));
+        const wrong = rows.find(({ amount }) => amount.value !== "" && !(amount.valueAsNumber > 0));
+        if (wrong) {
+          problem.textContent = `Enter a ${info(wrong.nutrient).label.toLowerCase()} target above zero, or leave it empty.`;
+          return wrong.amount.focus();
+        }
+        const metrics = rows.map(({ nutrient, size }) => ({ nutrient, size }));
+        const targets = Object.fromEntries(rows.map(({ nutrient, amount }) => [nutrient, amount.value === "" ? null : amount.valueAsNumber]));
+        attempt(save, async () => { await api("PUT", "/api/dashboard", { metrics, targets }); close(); draw(); }, problem);
       },
-    }, h("div", { class: "pair" }, inputs.map(([, label, input]) => field(label, input))), problem, h("div", { class: "actions" }, h("span"), save));
+    }, list, said, adding, problem, h("div", { class: "actions" }, h("button", { class: "button", type: "button", onclick: close }, "Cancel"), save));
   });
 }
 
@@ -335,7 +473,6 @@ function addWeight(day) {
         event.preventDefault();
         attempt(save, async () => {
           const saved = await api("POST", "/api/weights", { weight: weight.valueAsNumber, unit: unit.value, day, source: "Web" });
-          store.set("weight-unit", unit.value);
           close();
           toast(`Logged ${weightText(saved.kg)}`, "Undo", () => attempt(null, async () => { await api("DELETE", `/api/weights/${saved.id}`); draw(); }));
           draw();
@@ -429,30 +566,38 @@ function dayLabels(from, count, x) {
       dayName(addDays(from, index), count <= 7 ? { weekday: "short" } : { month: "short", day: "numeric" })));
 }
 
-function caloriesChart(history, title, today) {
-  const count = daysBetween(history.from, history.to) + 1;
-  const target = history.days.at(-1)?.target;
+/** Daily columns for one metric, with its target as a dashed line. Calories count exercise in each day's budget. */
+function metricChart(history, id, title, today) {
+  const count = daysBetween(history.from, history.to) + 1, isCalories = id === "calories", { label, colour } = info(id);
+  const valueOf = (day) => (isCalories ? day.calories : day.nutrients[id]);
+  const budgetOf = (day) => (isCalories ? (day.target ? day.target + day.exercise : null) : day.targets?.[id] ?? null);
+  const words = (value) => (isCalories ? `${whole(value)} calories` : withUnit(id, value));
+  const days = history.days.filter((day) => valueOf(day) !== undefined);
+  const target = history.targets?.[id];
   const card = h("section", { class: "card" }, h("h2", {}, title));
-  if (!history.days.length) return card.append(h("p", { class: "soft" }, "Nothing logged in these days yet.")), card;
-  const marks = ticks(0, Math.max(...history.days.map((day) => day.calories), target || 0, 500), 3);
-  const slot = (WIDTH - LEFT) / count, bar = Math.min(28, slot * .7), y = (value) => BOTTOM - value / marks.at(-1) * (BOTTOM - TOP);
+  if (!days.length) return card.append(h("p", { class: "soft" }, isCalories ? "Nothing logged in these days yet." : `No ${label.toLowerCase()} recorded in these days yet.`)), card;
+  const marks = ticks(0, Math.max(...days.map(valueOf), target || 0, isCalories ? 500 : 1), 3);
+  const slot = (WIDTH - LEFT) / count, width = Math.min(28, slot * .7), y = (value) => BOTTOM - value / marks.at(-1) * (BOTTOM - TOP);
   const x = (index) => LEFT + slot * (index + .5);
-  card.append(s("svg", { class: "chart", viewBox: `0 0 ${WIDTH} ${HEIGHT}`, role: "group", "aria-label": title },
-    marks.map((mark) => [s("line", { class: "gridline", x1: LEFT, x2: WIDTH, y1: y(mark), y2: y(mark) }), s("text", { x: LEFT - 8, y: y(mark) + 4, "text-anchor": "end" }, whole(mark))]),
-    history.days.map((day) => {
-      const index = daysBetween(history.from, day.day), top = y(day.calories), left = x(index) - bar / 2, round = Math.min(4, bar / 2, BOTTOM - top);
-      const label = `${dayName(day.day, { weekday: "short", month: "short", day: "numeric" })}${day.day === today ? ", so far" : ""}${day.target ? `, target ${whole(day.target + day.exercise)}` : ""}`;
-      return s("g", { tabindex: 0, role: "img", "aria-label": `${whole(day.calories)} calories, ${label}`, ...tipEvents(`${whole(day.calories)} calories`, label) },
+  card.append(s("svg", { class: "chart", viewBox: `0 0 ${WIDTH} ${HEIGHT}`, role: "group", "aria-label": title, "--fill": isCalories ? null : `var(--${colour})` },
+    marks.map((mark) => [s("line", { class: "gridline", x1: LEFT, x2: WIDTH, y1: y(mark), y2: y(mark) }), s("text", { x: LEFT - 8, y: y(mark) + 4, "text-anchor": "end" }, amountOf(id, mark))]),
+    days.map((day) => {
+      const value = valueOf(day), budget = budgetOf(day), index = daysBetween(history.from, day.day), top = y(value), left = x(index) - width / 2, round = Math.min(4, width / 2, BOTTOM - top);
+      const name = `${dayName(day.day, { weekday: "short", month: "short", day: "numeric" })}${day.day === today ? ", so far" : ""}${budget ? `, target ${amountOf(id, budget)}` : ""}`;
+      return s("g", { tabindex: 0, role: "img", "aria-label": `${words(value)}, ${name}`, ...tipEvents(words(value), name) },
         s("rect", { class: "hit", x: x(index) - slot / 2, y: TOP, width: slot, height: BOTTOM - TOP }),
-        s("path", { class: `column${day.target && day.calories > day.target + day.exercise ? " over" : ""}${bar < 9 ? " thin" : ""}`,
-          d: `M${left} ${BOTTOM}V${top + round}q0 ${-round} ${round} ${-round}h${bar - round * 2}q${round} 0 ${round} ${round}V${BOTTOM}Z` }));
+        // Going over is only a warning for calories: more protein or fibre can be the point.
+        s("path", { class: `column${isCalories && budget && value > budget ? " over" : ""}${width < 9 ? " thin" : ""}`,
+          d: `M${left} ${BOTTOM}V${top + round}q0 ${-round} ${round} ${-round}h${width - round * 2}q${round} 0 ${round} ${round}V${BOTTOM}Z` }));
     }),
     target ? [s("line", { class: "target", x1: LEFT, x2: WIDTH, y1: y(target), y2: y(target) }),
-      s("line", { class: "target", x1: WIDTH - 128, x2: WIDTH - 104, y1: 6, y2: 6 }), chartNote(`Target ${whole(target)}`)] : null,
+      s("line", { class: "target", x1: WIDTH - 128, x2: WIDTH - 104, y1: 6, y2: 6 }), chartNote(`Target ${amountOf(id, target)}`)] : null,
     dayLabels(history.from, count, x)));
-  card.append(table(["Day", "Calories", "Target"], history.days.toReversed().map((day) => [dayName(day.day), whole(day.calories), day.target ? whole(day.target + day.exercise) : "–"])));
+  card.append(table(["Day", isCalories ? "Calories" : `${label} (${info(id).unit})`, "Target"],
+    days.toReversed().map((day) => [dayName(day.day), amountOf(id, valueOf(day)), budgetOf(day) ? amountOf(id, budgetOf(day)) : "–"])));
   return card;
 }
+const caloriesChart = (history, title, today) => metricChart(history, "calories", title, today);
 
 function weightChart(history, title) {
   const card = h("section", { class: "card" }, h("h2", {}, title)), points = history.weights.map((point) => ({ ...point, value: inUnit(point.kg) }));
@@ -583,34 +728,139 @@ function chatCard({ turns }) {
 
 // MARK: Pages
 
-function hero(day) {
-  const { exercise } = day, target = day.targets.calories, budget = target + exercise, eaten = day.eaten.calories, left = Math.round(budget - eaten);
-  return h("section", { class: "card hero" },
-    h("div", {}, h("strong", {}, whole(target ? Math.abs(left) : eaten)),
-      h("p", { class: "what" }, target ? (left < 0 ? "calories over" : "calories left") : "calories eaten"),
-      target ? h("p", { class: "soft" }, `${whole(eaten)} eaten of ${whole(target)}${exercise >= .5 ? ` + ${whole(exercise)} exercise` : ""}`) : h("button", { class: "link", onclick: () => editTargets(day.targets) }, "Set a daily target")),
-    cookie(target ? eaten / budget : 0));
+/** What was recorded for a metric on a day, or null when nothing was: missing isn't the same as zero. */
+const recorded = (day, id) => (id === "calories" ? (day.entryCount ? day.eaten.calories : null) : day.eaten.nutrients[id] ?? null);
+const part = (value, target) => (target ? Math.min(100, Math.max(0, (value || 0) / target * 100)) : 0);
+const bar = (value, target, fill) => h("span", { class: `track${part(value, target) ? "" : " empty"}` }, h("i", { "--part": `${part(value, target)}%`, "--fill": fill }));
+const paint = (id) => ({ "--fill": `var(--${info(id).colour})`, "--on": `var(--${info(id).colour}-ink)` });
+
+function heroCard(day, id) {
+  const { label } = info(id), value = recorded(day, id);
+  if (id === "calories") {
+    // Exercise raises the day's budget, as it does in the app.
+    const { exercise } = day, target = day.targets.calories, budget = target + exercise, eaten = day.eaten.calories, left = Math.round(budget - eaten);
+    return h("section", { class: "card hero", ...paint(id) },
+      h("div", {}, h("strong", {}, whole(target ? Math.abs(left) : eaten)),
+        h("p", { class: "what" }, target ? (left < 0 ? "calories over" : "calories left") : "calories eaten"),
+        target ? h("p", {}, `${whole(eaten)} eaten of ${whole(target)}${exercise >= .5 ? ` + ${whole(exercise)} exercise` : ""}`) : h("button", { class: "link", onclick: () => customize(day) }, "Set a daily target")),
+      cookie(target ? eaten / budget : 0));
+  }
+  const target = day.targets[id], gap = target && value !== null ? target - value : null;
+  return h("section", { class: "card hero", ...paint(id) },
+    h("div", { class: "hero-text" }, h("p", { class: "what" }, label), h("strong", {}, value === null ? "—" : amountOf(id, value)),
+      h("p", {}, target ? `of ${withUnit(id, target)}` : value === null ? "Nothing recorded" : info(id).unit),
+      target ? [bar(value, target, "var(--on)"), h("p", { class: "small" }, value === null ? "Nothing recorded this day"
+        : gap > 0 ? `${withUnit(id, gap)} to target` : gap < 0 ? `${withUnit(id, -gap)} over target` : "Target reached")] : null),
+    cookie(target ? (value || 0) / target : 0));
 }
 
-function macros(day) {
-  const { eaten, targets } = day, extra = Object.entries(nutrients).filter(([id]) => id in eaten.nutrients && !MACROS.some(([macro]) => macro === id));
-  const incomplete = MACROS.filter(([id]) => day.entryCount && eaten.partial.includes(id)).map(([, label]) => label.toLowerCase());
-  return h("section", { class: "card" },
-    h("button", { class: "meters", "aria-label": "Edit daily targets", onclick: () => editTargets(targets) }, MACROS.map(([id, label, colour]) => {
-      const amount = eaten.nutrients[id] || 0, target = targets[id], part = target ? Math.min(100, amount / target * 100) : 0;
-      return h("span", {}, h("span", { class: "meter-text" }, h("span", {}, label), h("span", { class: "number" }, target ? `${whole(amount)} of ${whole(target)} g` : `${whole(amount)} g`)),
-        target ? h("span", { class: `track${part ? "" : " empty"}` }, h("i", { "--part": `${part}%`, "--fill": `var(--${colour})` })) : null);
-    })),
+function featuredTile(day, id) {
+  const { label } = info(id), value = recorded(day, id), target = day.targets[id];
+  return h("section", { class: "card tile-metric", ...paint(id) }, h("p", {}, label), h("b", {}, value === null ? "—" : withUnit(id, value)),
+    target ? bar(value, target, "var(--on)") : null,
+    h("p", { class: "small" }, value === null ? "Nothing recorded" : target ? `of ${withUnit(id, target)}` : "No target set"));
+}
+
+const compactRow = (day, id) => {
+  const { label } = info(id), value = recorded(day, id), target = day.targets[id];
+  return h("li", { ...paint(id) }, h("span", { class: "meter-text" }, h("span", {}, h("i", { class: "dot-mark", "aria-hidden": "true" }), label),
+    h("span", { class: "number" }, value === null ? "—" : target ? `${amountOf(id, value)} of ${withUnit(id, target)}` : withUnit(id, value))),
+  target ? bar(value, target, "var(--fill)") : null);
+};
+
+function dashboard(day) {
+  const metrics = day.dashboard, chosen = new Set(metrics.map(({ nutrient }) => nutrient));
+  const pick = (size) => metrics.filter((metric) => metric.size === size).map(({ nutrient }) => nutrient);
+  const [hero] = pick("hero"), featured = pick("featured"), compact = pick("compact");
+  const extra = Object.entries(nutrients).filter(([id]) => id in day.eaten.nutrients && !chosen.has(id));
+  const incomplete = metrics.filter(({ nutrient }) => day.entryCount && day.eaten.partial.includes(nutrient)).map(({ nutrient }) => info(nutrient).label.toLowerCase());
+  const notes = [
     incomplete.length ? h("p", { class: "soft small" }, `Some foods don't list ${listOf(incomplete)}, so the real total is higher.`) : null,
-    extra.length ? h("details", { class: "more" }, h("summary", {}, "More nutrients"), nutrientList(eaten.nutrients, extra)) : null);
+    extra.length ? h("details", { class: "more" }, h("summary", {}, "More nutrients"), nutrientList(day.eaten.nutrients, extra)) : null,
+  ].filter(Boolean);
+  return [
+    h("div", { class: "dash-head" }, h("h2", {}, "Dashboard"), h("button", { class: "button", onclick: () => customize(day) }, "Customize")),
+    hero ? heroCard(day, hero) : null,
+    featured.length ? h("div", { class: "featured" }, featured.map((id) => featuredTile(day, id))) : null,
+    compact.length || notes.length ? h("section", { class: "card" }, compact.length ? h("ul", { class: "meters" }, compact.map((id) => compactRow(day, id))) : null, notes) : null,
+  ];
 }
 
-const mealCard = ({ meal, calories, entries }) => {
+// MARK: Receipt. The day as a till receipt, like the app's.
+
+/** A barcode that's the same every time for the same day. */
+function barcode(day) {
+  let seed = Number(day.replaceAll("-", "")), x = 0;
+  const random = () => { seed = (seed * 1103515245 + 12345) % 2147483648; return seed / 2147483648; };
+  const bars = [];
+  while (x < 240) {
+    const width = 1 + Math.floor(random() * 4);
+    if (random() < .5) bars.push(s("rect", { x, y: 0, width, height: 34 }));
+    x += width + 1;
+  }
+  return s("svg", { class: "barcode", viewBox: "0 0 240 34", preserveAspectRatio: "none", "aria-hidden": "true" }, bars);
+}
+
+function receiptNote(day, lines, items) {
+  if (!items) return "nothing on the tab yet";
+  const best = lines.filter((line) => line.value !== null && line.target).map((line) => ({ ...line, ratio: line.value / line.target })).sort((a, b) => b.ratio - a.ratio)[0];
+  if (best?.ratio >= .7) return best.ratio >= 1 ? `${best.label.toLowerCase()} goal hit — nice!` : `${best.label.toLowerCase()} goal ${Math.floor(best.ratio * 100)}% — nice!`;
+  const target = day.targets.calories;
+  if (target && day.eaten.calories > target + day.exercise) return "tomorrow's a fresh page";
+  return items === 1 ? "one item logged — it all counts" : `${items} items logged — tidy day`;
+}
+
+function showReceipt(day) {
+  const calories = (value) => `${whole(value)} cal`;
+  const items = day.meals.reduce((sum, meal) => sum + meal.entries.length, 0), target = day.targets.calories;
+  const lines = day.dashboard.filter(({ nutrient }) => nutrient !== "calories")
+    .map(({ nutrient }) => ({ id: nutrient, label: info(nutrient).label, value: recorded(day, nutrient), target: day.targets[nutrient] }));
+  // Each row is [kind, left, right], so the same rows make the paper and the copied text.
+  const rows = [["title", "CALORIFY"], ["centre", dayName(day.day, { weekday: "short", day: "numeric", month: "short", year: "numeric" }).toUpperCase()], ["rule"]];
+  if (!items) rows.push(["centre", "NO ITEMS"]);
+  for (const meal of day.meals) {
+    rows.push(["meal", MEALS[meal.meal][0].toUpperCase()]);
+    for (const entry of meal.entries) rows.push(["line", [entry.name, portion(entry)].filter((part) => part && part !== "1 serving").join(" "), calories(entry.calories)]);
+  }
+  rows.push(["rule"], ["line", "SUBTOTAL", calories(day.eaten.calories)]);
+  if (target) {
+    const change = target + day.exercise - day.eaten.calories;
+    rows.push(["line", "BUDGET", calories(target)]);
+    if (day.exercise >= .5) rows.push(["line", "ACTIVITY CREDIT", `+${calories(day.exercise)}`]);
+    rows.push(["total", change >= 0 ? "CHANGE DUE" : "OVER BY", calories(Math.abs(change))]);
+  }
+  if (lines.length) {
+    rows.push(["rule"]);
+    for (const line of lines) rows.push(["line", line.label.toUpperCase(), line.value === null ? "—" : line.target ? `${amountOf(line.id, line.value)} / ${withUnit(line.id, line.target)}` : withUnit(line.id, line.value)]);
+  }
+  rows.push(["barcode"], ["centre", `${items} ${items === 1 ? "ITEM" : "ITEMS"} · THANK YOU`], ["note", receiptNote(day, lines, items)]);
+
+  openDialog("Receipt", dayName(day.day), (close) => {
+    const paper = h("div", { class: "receipt", role: "document" }, rows.map(([kind, left, right], index) => {
+      const look = { "--row": index };
+      if (kind === "rule") return h("hr", look);
+      if (kind === "barcode") return h("div", look, barcode(day.day));
+      if (kind === "line" || kind === "total") return h("p", { class: kind, ...look }, h("span", {}, left), h("span", {}, right));
+      return h("p", { class: kind, ...look }, left);
+    }));
+    const text = rows.filter(([kind]) => kind !== "barcode").map(([kind, left, right]) => (kind === "rule" ? "-".repeat(32) : right ? `${left}  ${right}` : left)).join("\n");
+    const copy = h("button", { class: "button", type: "button" }, "Copy");
+    copy.addEventListener("click", () => attempt(copy, async () => {
+      await navigator.clipboard.writeText(text).catch(() => { throw new Error("This browser wouldn't copy it."); });
+      toast("Receipt copied");
+    }));
+    return h("div", { class: "form" }, paper, h("div", { class: "actions" }, copy, h("button", { class: "button main", type: "button", onclick: close }, "Done")));
+  });
+}
+
+const mealCard = ({ meal, calories, entries }, day) => {
   const [label, colour] = MEALS[meal];
-  return h("section", { class: "card meal" }, h("header", { "--fill": `var(--${colour})`, "--on": `var(--${colour}-ink)` }, h("span", {}, label), h("span", { class: "number" }, whole(calories))),
-    h("ul", { class: "rows" }, entries.map((entry) => h("li", {}, h("button", { class: "row", onclick: () => editEntry(entry) },
+  return h("section", { class: "card meal" }, h("header", { "--fill": `var(--${colour})`, "--on": `var(--${colour}-ink)` }, h("span", {}, label),
+    h("span", { class: "meal-total" }, h("span", { class: "number" }, whole(calories)),
+      h("button", { class: "add", "aria-label": `Add food to ${label.toLowerCase()}`, onclick: () => addFood(day.day, meal) }, "+"))),
+    entries.length ? h("ul", { class: "rows" }, entries.map((entry) => h("li", {}, h("button", { class: "row", onclick: () => editEntry(entry) },
       h("span", {}, entry.name, entry.estimate ? h("span", { class: "tag" }, "estimate") : null, h("small", {}, [entry.brand, portion(entry)].filter((part) => part && part !== "1 serving").join(" · "))),
-      h("span", { class: "number" }, whole(entry.calories)))))));
+      h("span", { class: "number" }, whole(entry.calories)))))) : h("p", { class: "soft nothing-yet" }, "Nothing yet"));
 };
 
 function weightCard(day) {
@@ -620,27 +870,47 @@ function weightCard(day) {
     weight ? [h("b", {}, weightText(weight.kg)), h("span", {}, trend || dayName(weight.day, { month: "short", day: "numeric" }))] : h("span", {}, "Tap to log it"));
 }
 
-async function todayPage(wanted) {
-  const day = await api("GET", `/api/day${wanted ? `?day=${encodeURIComponent(wanted)}` : ""}`);
-  const [week, month] = await Promise.all([api("GET", `/api/history?from=${addDays(day.day, -6)}&to=${day.day}`), api("GET", `/api/history?from=${addDays(day.day, -29)}&to=${day.day}`)]);
+/** The day's name with arrows to the days either side. Today and Meals share the day, as in the app. */
+function dayBar(day, page) {
   const isToday = day.day === day.today;
-  const talk = isToday ? await api("GET", "/api/chat") : {};
-  const go = (to) => { location.hash = to === day.today ? "#/today" : `#/today/${to}`; };
+  const go = (to) => { location.hash = to === day.today ? `#/${page}` : `#/${page}/${to}`; };
+  return h("div", { class: "bar" }, h("button", { class: "round", "aria-label": "Previous day", onclick: () => go(addDays(day.day, -1)) }, "‹"),
+    h("h1", {}, dayName(day.day), isToday ? null : h("a", { class: "back small", href: `#/${page}` }, "Go to today")),
+    h("button", { class: "round", "aria-label": "Next day", disabled: day.day >= day.today, onclick: () => go(addDays(day.day, 1)) }, "›"));
+}
+
+async function todayPage(wanted) {
+  const day = await getDay(wanted);
+  const [week, month] = await Promise.all([api("GET", `/api/history?from=${addDays(day.day, -6)}&to=${day.day}`), api("GET", `/api/history?from=${addDays(day.day, -29)}&to=${day.day}`)]);
+  const talk = day.day === day.today ? await api("GET", "/api/chat") : {};
   return [
-    h("div", { class: "bar" }, h("button", { class: "round", "aria-label": "Previous day", onclick: () => go(addDays(day.day, -1)) }, "‹"),
-      h("h1", {}, dayName(day.day), isToday ? null : h("a", { class: "back small", href: "#/today" }, "Go to today")),
-      h("button", { class: "round", "aria-label": "Next day", disabled: day.day >= day.today, onclick: () => go(addDays(day.day, 1)) }, "›")),
+    dayBar(day, "today"),
     h("div", { class: "columns" },
-      h("div", { class: "stack" }, hero(day), talk.connected ? chatCard(talk) : null, macros(day), day.meals.map(mealCard),
-        day.entryCount ? null : h("section", { class: "card empty-day" }, h("p", { class: "soft" }, isToday ? "Nothing logged yet today." : "Nothing was logged this day.")),
+      h("div", { class: "stack" }, dashboard(day), talk.connected ? chatCard(talk) : null,
         h("button", { class: "button main", onclick: () => addFood(day.day) }, "Add food"), weightCard(day)),
       h("div", { class: "stack wide-only" }, caloriesChart(week, "Calories, last 7 days", day.today), weightChart(month, "Weight, last 30 days"))),
   ];
 }
 
+async function mealsPage(wanted) {
+  const day = await getDay(wanted);
+  const target = day.targets.calories, budget = target + day.exercise, eaten = day.eaten.calories, left = budget - eaten;
+  const figure = (label, value) => h("p", {}, h("b", { class: "number" }, whole(value)), label);
+  const found = Object.fromEntries(day.meals.map((meal) => [meal.meal, meal]));
+  return [
+    dayBar(day, "meals"),
+    h("div", { class: "stack" },
+      h("section", { class: "card strip", ...paint("calories") }, figure("Eaten", eaten),
+        target ? [figure(left < 0 ? "Over" : "Left", Math.abs(left)), figure(day.exercise >= .5 ? "Budget with exercise" : "Budget", budget)]
+          : h("button", { class: "link", onclick: () => customize(day) }, "Set a daily target")),
+      h("div", { class: "meal-grid" }, Object.keys(MEALS).map((meal) => mealCard(found[meal] || { meal, calories: 0, entries: [] }, day))),
+      h("div", { class: "duo" }, h("button", { class: "button main", onclick: () => addFood(day.day) }, "Add food"), h("button", { class: "button", onclick: () => showReceipt(day) }, "Receipt"))),
+  ];
+}
+
 async function trendsPage() {
   const range = [7, 30, 90].includes(Number(store.get("range"))) ? Number(store.get("range")) : 30;
-  const { today } = await api("GET", "/api/day");
+  const { today, dashboard: metrics } = await getDay();
   const history = await api("GET", `/api/history?from=${addDays(today, 1 - range)}&to=${today}`);
   const complete = history.days.filter((day) => day.day !== today && !day.partial.includes("protein") && day.nutrients.protein !== undefined);
   const first = history.weights[0], last = history.weights.at(-1), change = first && last && first !== last ? inUnit(last.kg - first.kg) : null;
@@ -653,7 +923,7 @@ async function trendsPage() {
         tile("Average calories", history.averageCalories === null ? "–" : whole(history.averageCalories), history.averagedDays ? `${history.averagedDays} logged ${history.averagedDays === 1 ? "day" : "days"}, not counting today` : "No full days logged yet"),
         tile("Average protein", complete.length ? `${whole(complete.reduce((sum, day) => sum + day.nutrients.protein, 0) / complete.length)} g` : "–", complete.length ? `${complete.length} ${complete.length === 1 ? "day" : "days"} where every food lists it` : "No days where every food lists it"),
         tile("Weight change", change === null ? "–" : `${change > 0 ? "+" : change < 0 ? "−" : ""}${Math.abs(change).toFixed(1)} ${weightUnit()}`, change === null ? "Needs two weigh-ins" : `Since ${dayName(first.day, { month: "short", day: "numeric" })}`)),
-      h("div", { class: "columns" }, caloriesChart(history, "Calories", today), weightChart(history, "Weight"))),
+      h("div", { class: "columns" }, metrics.map(({ nutrient }) => metricChart(history, nutrient, info(nutrient).label, today)), weightChart(history, "Weight"))),
   ];
 }
 
@@ -821,11 +1091,20 @@ function connectAgent(person) {
 }
 
 async function settingsPage() {
-  const me = await api("GET", "/api/me");
+  const [me] = await Promise.all([api("GET", "/api/me"), getDay()]);
   const { people } = me.manage ? await api("GET", "/api/people") : { people: [] };
+  const units = h("section", { class: "card" }, h("h2", {}, "Show weight in"),
+    h("div", { class: "chips", role: "group", "aria-label": "Show weight in" }, [["kg", "Kilograms"], ["lb", "Pounds"]].map(([value, label]) =>
+      h("button", { class: "button", "aria-pressed": String(unit === value), onclick: (event) => attempt(event.currentTarget, async () => {
+        if (unit === value) return;
+        await api("PUT", "/api/settings", { weight_unit: value });
+        toast(`Weights are now in ${label.toLowerCase()}`);
+        await draw();
+      }) }, `${label} (${value})`))),
+    h("p", { class: "soft small" }, `For ${me.name}, here, in the iPhone app and for your agent.`));
   return [
     h("div", { class: "bar" }, h("h1", {}, "Settings"), h("button", { class: "button", onclick: () => attempt(null, async () => { await api("POST", "/api/logout"); showLogin(); }) }, "Sign out")),
-    h("div", { class: "stack" },
+    h("div", { class: "stack" }, units,
       h("a", { class: "card row-card", href: "#/menus" }, h("span", {}, h("b", {}, "Restaurant menus"), h("small", {}, "Update what restaurants serve")), "›"),
       me.manage ? null : h("section", { class: "card" }, h("p", {}, `Signed in as ${me.name}.`), h("p", { class: "soft" }, "This sign-in can't manage people and devices.")),
       people.map((person) => h("section", { class: "card meal" },
@@ -879,18 +1158,27 @@ function showSetup() {
 }
 
 /** Loads and shows the current page. While it loads, the old one stays put. */
+let shownDay = null;  // the day Today and Meals are showing, when it isn't today
 async function draw(moved = false) {
   WIDTH = innerWidth < 900 ? 350 : 520;
   const mine = ++drawing, [, page = "today", detail] = location.hash.split("/");
   try {
     if (!Object.keys(nutrients).length) nutrients = await api("GET", "/api/nutrients");
-    const content = await (page === "trends" ? trendsPage() : page === "foods" ? foodsPage() : page === "settings" ? settingsPage() : page === "menus" ? menusPage() : todayPage(detail));
+    const content = await (page === "trends" ? trendsPage() : page === "foods" ? foodsPage() : page === "settings" ? settingsPage() : page === "menus" ? menusPage()
+      : page === "meals" ? mealsPage(detail) : todayPage(detail));
     if (mine !== drawing) return;
     // Opened details stay open when the page refreshes itself.
     const open = moved ? [] : [...$("main").querySelectorAll("details")].map((item) => item.open);
     hideTip();
     $("top").hidden = false;
-    document.querySelectorAll("[data-page]").forEach((link) => link.dataset.page === (page === "menus" ? "settings" : ["trends", "foods", "settings"].includes(page) ? page : "today") ? link.setAttribute("aria-current", "page") : link.removeAttribute("aria-current"));
+    if (page === "today" || page === "meals") shownDay = detail || null;
+    const current = page === "menus" ? "settings" : ["meals", "trends", "foods", "settings"].includes(page) ? page : "today";
+    document.querySelectorAll("[data-page]").forEach((link) => {
+      if (link.dataset.page === current) link.setAttribute("aria-current", "page");
+      else link.removeAttribute("aria-current");
+      // Switching between Today and Meals keeps the day, as in the app.
+      if (["today", "meals"].includes(link.dataset.page)) link.href = `#/${link.dataset.page}${shownDay ? `/${shownDay}` : ""}`;
+    });
     $("main").replaceChildren(...content);
     if (chat.typing?.isConnected) chat.typing.focus({ preventScroll: true });
     chat.typing = null;

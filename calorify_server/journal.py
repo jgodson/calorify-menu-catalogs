@@ -1,9 +1,9 @@
-"""The food log: entries, saved foods, weights, and targets, in one SQLite file.
+"""The food log: entries, saved foods, weights, targets, and the dashboard, in one SQLite file.
 
 Entries keep a copy of the nutrition they were logged with, so editing or removing a food,
 or a restaurant changing its menu, never rewrites past days.
 
-Saved foods are shared by everyone on the server. Entries, weights, and targets belong to one person,
+Saved foods are shared by everyone on the server. Entries, weights, targets, and dashboards belong to one person,
 and a Journal only ever reads and changes its own person's.
 """
 
@@ -25,6 +25,11 @@ from .nutrition import (MAX_CALORIES, NUTRIENTS, UNITS, LogError, check_label, c
 
 MEALS = ["breakfast", "lunch", "dinner", "snack"]
 TARGETS = ["calories", *NUTRIENTS]
+SIZES = ["hero", "featured", "compact"]
+# What the dashboard shows until the person chooses, the same as the iPhone app's.
+DEFAULT_DASHBOARD = [{"nutrient": "calories", "size": "hero"}, {"nutrient": "protein", "size": "featured"},
+                     {"nutrient": "sodium", "size": "featured"}, {"nutrient": "fibre", "size": "featured"},
+                     {"nutrient": "carbohydrate", "size": "compact"}, {"nutrient": "total_fat", "size": "compact"}]
 MAX_SYNC_RECORDS = 1000
 # Records made here, rather than on the phone, sync under this prefix and their own id.
 SERVER_ID = "server:"
@@ -101,6 +106,12 @@ END;
 """, """
 -- Calories the phone adds to a day's budget: exercise entered in the app, and active energy if the person counts it.
 CREATE TABLE exercise (person TEXT NOT NULL, day TEXT NOT NULL, calories REAL NOT NULL, PRIMARY KEY (person, day));
+""", """
+-- The metrics a person chose for their dashboard, in order, with each one's size. Targets stay in their own table.
+CREATE TABLE dashboards (person TEXT PRIMARY KEY, metrics TEXT NOT NULL, updated_at TEXT NOT NULL);
+""", """
+-- Each person's preferences, such as showing weight in kg or lb. Weights themselves are always kept in kg.
+CREATE TABLE settings (person TEXT PRIMARY KEY, weight_unit TEXT, updated_at TEXT NOT NULL);
 """]
 
 
@@ -480,21 +491,89 @@ class Journal:
 
     def set_targets(self, changes: dict) -> dict:
         """Sets daily targets from today on. A null amount removes that target."""
+        self._check_targets(changes)
+        with self.write() as db:
+            return self._save_targets(db, changes)
+
+    @staticmethod
+    def _check_targets(changes: object) -> None:
+        if not isinstance(changes, dict):
+            raise LogError("targets must be an object.")
         unknown = sorted(set(changes) - set(TARGETS))
         if unknown:
             raise LogError(f"Unknown targets: {', '.join(unknown)}. Use: {', '.join(TARGETS)}.")
-        with self.write() as db:
-            today = self.day()
-            amounts = self.targets(today)
-            for key, value in changes.items():
-                if value is None:
-                    amounts.pop(key, None)
-                else:
-                    amounts[key] = positive(value, key, 100_000)
-            db.execute("INSERT INTO targets (person, day, amounts) VALUES (?, ?, ?) "
-                       "ON CONFLICT (person, day) DO UPDATE SET amounts = excluded.amounts",
-                       (self.person, today, json.dumps(amounts)))
+
+    def _save_targets(self, db: sqlite3.Connection, changes: dict) -> dict:
+        today = self.day()
+        amounts = self.targets(today)
+        for key, value in changes.items():
+            if value is None:
+                amounts.pop(key, None)
+            else:
+                amounts[key] = positive(value, key, 100_000)
+        db.execute("INSERT INTO targets (person, day, amounts) VALUES (?, ?, ?) "
+                   "ON CONFLICT (person, day) DO UPDATE SET amounts = excluded.amounts",
+                   (self.person, today, json.dumps(amounts)))
         return amounts
+
+    # MARK: Dashboard
+
+    def saved_dashboard(self) -> list[dict] | None:
+        """The metrics the person chose, or None if they never have."""
+        rows = self.rows("SELECT metrics FROM dashboards WHERE person = ?", self.person)
+        return json.loads(rows[0]["metrics"]) if rows else None
+
+    def dashboard(self) -> list[dict]:
+        """The metrics to show, in order: the person's choice, or the same ones the app starts with."""
+        return self.saved_dashboard() or copy.deepcopy(DEFAULT_DASHBOARD)
+
+    def set_dashboard(self, metrics: object, targets: object = None) -> dict:
+        """Saves the dashboard, and any targets changed with it, together.
+
+        Each metric is {nutrient, size}. Only one can be the hero: any after the first become featured.
+        """
+        if not isinstance(metrics, list) or not 1 <= len(metrics) <= len(TARGETS):
+            raise LogError(f"metrics must be a list of 1 to {len(TARGETS)} items.")
+        cleaned, seen = [], set()
+        for item in metrics:
+            if not isinstance(item, dict) or item.get("nutrient") not in TARGETS:
+                raise LogError(f"Each metric needs a nutrient, one of: {', '.join(TARGETS)}.")
+            if item.get("size") not in SIZES:
+                raise LogError(f"Each metric needs a size, one of: {', '.join(SIZES)}.")
+            if item["nutrient"] in seen:
+                raise LogError(f"{item['nutrient']} is on the dashboard twice.")
+            seen.add(item["nutrient"])
+            hero = item["size"] == "hero" and not any(metric["size"] == "hero" for metric in cleaned)
+            cleaned.append({"nutrient": item["nutrient"], "size": "hero" if hero else "featured" if item["size"] == "hero" else item["size"]})
+        if targets is not None:
+            self._check_targets(targets)
+        with self.write() as db:
+            db.execute("INSERT INTO dashboards (person, metrics, updated_at) VALUES (?, ?, ?) "
+                       "ON CONFLICT (person) DO UPDATE SET metrics = excluded.metrics, updated_at = excluded.updated_at",
+                       (self.person, json.dumps(cleaned), utc_now()))
+            amounts = self._save_targets(db, targets) if targets else self.targets(self.day())
+        return {"dashboard": cleaned, "targets": amounts}
+
+    # MARK: Settings
+
+    def saved_weight_unit(self) -> str | None:
+        """kg or lb, or None if the person never chose."""
+        rows = self.rows("SELECT weight_unit FROM settings WHERE person = ?", self.person)
+        return rows[0]["weight_unit"] if rows else None
+
+    def weight_unit(self) -> str:
+        return self.saved_weight_unit() or "kg"
+
+    def set_settings(self, changes: object) -> dict:
+        if not isinstance(changes, dict) or set(changes) - {"weight_unit"}:
+            raise LogError("Settings can only change weight_unit.")
+        if changes.get("weight_unit") not in ("kg", "lb"):
+            raise LogError("weight_unit must be kg or lb.")
+        with self.write() as db:
+            db.execute("INSERT INTO settings (person, weight_unit, updated_at) VALUES (?, ?, ?) "
+                       "ON CONFLICT (person) DO UPDATE SET weight_unit = excluded.weight_unit, updated_at = excluded.updated_at",
+                       (self.person, changes["weight_unit"], utc_now()))
+        return {"weight_unit": changes["weight_unit"]}
 
     def log_weight(self, weight: object, unit: object = "kg", day: object = None, time: object = None,
                    source: object = None) -> dict:
@@ -644,7 +723,8 @@ class Journal:
             page = found[:limit]
             result: dict = {"entries": [], "weights": [], "deleted": {"entries": [], "weights": []}, "from": since,
                             "cursor": page[-1]["seq"] if page else since, "more": len(found) > limit,
-                            "targets": self.targets(self.day()), "zone": self.zone.key}
+                            "targets": self.targets(self.day()), "dashboard": self.saved_dashboard(),
+                            "weight_unit": self.saved_weight_unit(), "zone": self.zone.key}
             for change in page:
                 kind, record = change["kind"], change["record"]
                 column, value = ("id", record.removeprefix(SERVER_ID)) if record.startswith(SERVER_ID) else ("external_id", record)
@@ -731,7 +811,7 @@ class Journal:
         day = self.day(day)
         entries = self.entries(day)
         return {
-            **self.summary(day), "today": self.day(), "weight": self.weight_on(day),
+            **self.summary(day), "today": self.day(), "weight": self.weight_on(day), "weightUnit": self.weight_unit(),
             "meals": [{"meal": meal, "calories": round(sum(entry["calories"] for entry in found), 1), "entries": found}
                       for meal in MEALS if (found := [entry for entry in entries if entry["meal"] == meal])],
         }
@@ -746,10 +826,10 @@ class Journal:
                              "AND deleted_at IS NULL", self.person, first, last):
             days.setdefault(row["day"], []).append({"calories": row["calories"], "nutrients": json.loads(row["nutrients"])})
         exercise = self.exercise(first, last)
-        logged = [{"day": day, **totals(items), "target": self.targets(day).get("calories"), "exercise": exercise.get(day, 0)}
-                  for day, items in sorted(days.items())]
+        logged = [{"day": day, **totals(items), "target": (targets := self.targets(day)).get("calories"), "targets": targets,
+                   "exercise": exercise.get(day, 0)} for day, items in sorted(days.items())]
         # Today is still being eaten, so it would drag the average down.
         complete = [day["calories"] for day in logged if day["day"] != self.day()]
-        return {"from": first, "to": last, "days": logged, "weights": self.weights(first, last),
+        return {"from": first, "to": last, "days": logged, "targets": self.targets(last), "weights": self.weights(first, last),
                 "averageCalories": round(sum(complete) / len(complete)) if complete else None,
                 "averagedDays": len(complete)}

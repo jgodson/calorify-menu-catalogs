@@ -269,7 +269,7 @@ def make_handler(store: Store, config: Config, journal: Journal | None = None, a
                 case ("GET" | "HEAD", "me"):
                     return {"name": caller.name, "manage": caller.manage, "tokenId": caller.token_id}
                 case ("GET" | "HEAD", "day"):
-                    return journal.full_day(query.get("day"))
+                    return {**journal.full_day(query.get("day")), "dashboard": journal.dashboard()}
                 case ("GET" | "HEAD", "history"):
                     return journal.history(query.get("from"), query.get("to"))
                 case ("GET" | "HEAD", "nutrients"):
@@ -312,6 +312,11 @@ def make_handler(store: Store, config: Config, journal: Journal | None = None, a
                     return chat.send(journal, caller.name, self.read_json(MAX_CHAT_BYTES))
                 case ("PUT", "targets"):
                     return {"targets": journal.set_targets(self.read_json())}
+                case ("PUT", "dashboard"):
+                    body = self.read_json()
+                    return journal.set_dashboard(body.get("metrics"), body.get("targets"))
+                case ("PUT", "settings"):
+                    return journal.set_settings(self.read_json())
             return None
 
         # MARK: Routes

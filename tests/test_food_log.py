@@ -148,6 +148,38 @@ class JournalTests(LogTestCase):
         self.assertEqual(self.journal.targets("2026-12-09"), {"calories": 2500, "protein": 100})
         self.assertEqual(self.journal.targets("2026-12-10"), {"calories": 2200})
 
+    def test_the_dashboard_starts_like_the_app_and_keeps_the_persons_choice(self):
+        self.assertIsNone(self.journal.saved_dashboard())
+        self.assertEqual(self.journal.dashboard()[0], {"nutrient": "calories", "size": "hero"})
+        saved = self.journal.set_dashboard([{"nutrient": "sodium", "size": "hero"}, {"nutrient": "protein", "size": "hero"},
+                                            {"nutrient": "calories", "size": "compact"}], {"sodium": 2000, "protein": 120})
+        self.assertEqual([metric["size"] for metric in saved["dashboard"]], ["hero", "featured", "compact"])
+        self.assertEqual(saved["targets"], {"sodium": 2000, "protein": 120})
+        self.assertEqual(self.journal.saved_dashboard(), saved["dashboard"])
+        self.assertEqual(self.journal.changes()["dashboard"], saved["dashboard"])
+        other = self.journal.for_person("someone-else")
+        self.assertIsNone(other.saved_dashboard())
+
+    def test_a_bad_dashboard_changes_nothing(self):
+        self.journal.set_targets({"calories": 2000})
+        for metrics, targets in (([], None), ([{"nutrient": "fat", "size": "hero"}], None), ([{"nutrient": "iron", "size": "huge"}], None),
+                                 ([{"nutrient": "iron", "size": "compact"}] * 2, None), ("calories", None),
+                                 ([{"nutrient": "iron", "size": "compact"}], {"iron": -1})):
+            with self.subTest(metrics=metrics, targets=targets), self.assertRaises(LogError):
+                self.journal.set_dashboard(metrics, targets)
+        self.assertIsNone(self.journal.saved_dashboard())
+        self.assertEqual(self.journal.targets(self.journal.day()), {"calories": 2000})
+
+    def test_history_has_each_days_targets(self):
+        with self.clock(2026, 12, 1, 12):
+            self.journal.set_targets({"calories": 2500, "fibre": 30})
+            self.log({"name": "Soup", "calories": 150, "nutrients": {"fibre": 4}}, meal="lunch")
+        with self.clock(2026, 12, 3, 12):
+            self.journal.set_targets({"fibre": 35})
+            history = self.journal.history("2026-12-01", "2026-12-03")
+        self.assertEqual(history["days"][0]["targets"], {"calories": 2500, "fibre": 30})
+        self.assertEqual(history["targets"], {"calories": 2500, "fibre": 35})
+
     def test_repeats_and_misread_labels_are_flagged(self):
         self.assertEqual(self.log({"name": "Soup", "calories": 150}, meal="lunch")["warnings"], [])
         self.assertIn("already logged", self.log({"name": "Soup", "calories": 150}, meal="lunch")["warnings"][0])
@@ -484,7 +516,7 @@ class ServerTestCase(LogTestCase):
 
 class ServerTests(ServerTestCase):
     def test_every_food_log_route_needs_the_token(self):
-        for method, path in (("GET", "/api/day"), ("GET", "/api/foods?q=x"), ("POST", "/api/entries"), ("POST", "/api/sync"), ("PUT", "/api/targets"),
+        for method, path in (("GET", "/api/day"), ("GET", "/api/foods?q=x"), ("POST", "/api/entries"), ("POST", "/api/sync"), ("PUT", "/api/targets"), ("PUT", "/api/dashboard"), ("PUT", "/api/settings"),
                              ("PATCH", "/api/entries/x"), ("DELETE", "/api/weights/x"), ("POST", "/mcp"), ("GET", "/mcp"), ("GET", "/api/people"), ("GET", "/api/me")):
             with self.subTest(path=path, method=method):
                 self.assertEqual(self.request(method, path, token=None)[0], 401)
@@ -594,6 +626,27 @@ class ServerTests(ServerTestCase):
         self.assertIn("Unknown nutrients", self.request("POST", "/api/foods", {"name": "X", "calories": 1, "nutrients": {"fat": 1}})[1]["error"])
         self.assertEqual(self.request("GET", "/api/nothing")[0], 404)
 
+    def test_the_web_page_reads_and_saves_the_dashboard(self):
+        self.assertEqual(self.request("GET", "/api/day")[1]["dashboard"][0], {"nutrient": "calories", "size": "hero"})
+        self.assertIsNone(self.request("GET", "/api/sync")[1]["dashboard"])
+        metrics = [{"nutrient": "protein", "size": "hero"}, {"nutrient": "calories", "size": "featured"}]
+        status, reply, _ = self.request("PUT", "/api/dashboard", {"metrics": metrics, "targets": {"protein": 140, "calories": 2100}})
+        self.assertEqual((status, reply["dashboard"], reply["targets"]), (200, metrics, {"protein": 140, "calories": 2100}))
+        day = self.request("GET", "/api/day")[1]
+        self.assertEqual((day["dashboard"], day["targets"]["protein"]), (metrics, 140))
+        self.assertEqual(self.request("GET", "/api/sync")[1]["dashboard"], metrics)
+        self.assertEqual(self.request("PUT", "/api/dashboard", {"metrics": []})[0], 422)
+
+    def test_the_weight_unit_is_one_setting_for_the_web_phone_and_agent(self):
+        self.assertEqual(self.request("GET", "/api/day")[1]["weightUnit"], "kg")
+        self.assertIsNone(self.request("GET", "/api/sync")[1]["weight_unit"])
+        self.assertEqual(self.request("PUT", "/api/settings", {"weight_unit": "lb"})[1], {"weight_unit": "lb"})
+        self.assertEqual(self.request("GET", "/api/day")[1]["weightUnit"], "lb")
+        self.assertEqual(self.request("GET", "/api/sync")[1]["weight_unit"], "lb")
+        for body in ({"weight_unit": "stone"}, {"weight_unit": "kg", "theme": "dark"}):
+            self.assertEqual(self.request("PUT", "/api/settings", body)[0], 422)
+        self.assertEqual(self.journal.for_person("someone-else").weight_unit(), "kg")
+
     # MARK: MCP
 
     def rpc(self, method, params=None, headers=None, request_id=1):
@@ -639,6 +692,17 @@ class ServerTests(ServerTestCase):
         self.assertIn("Unknown field items[0].kcal", failure("log_food", {"items": [{"name": "X", "kcal": 1}]}))
         self.assertIn("calories must be a number", failure("log_food", {"items": [{"name": "X"}]}))
         self.assertEqual(self.rpc("tools/call", {"name": "nope"})[1]["error"]["code"], -32602)
+
+    def test_agent_can_read_and_change_the_dashboard(self):
+        def call(name, arguments):
+            result = self.rpc("tools/call", {"name": name, "arguments": arguments})[1]["result"]
+            return result["isError"], result["content"][0]["text"] if result["isError"] else json.loads(result["content"][0]["text"])
+        self.assertEqual(call("get_dashboard", {})[1]["dashboard"][0]["nutrient"], "calories")
+        failed, message = call("set_dashboard", {"metrics": [{"nutrient": "sodium", "size": "big"}]})
+        self.assertTrue(failed)
+        self.assertIn("metrics[0].size must be one of", message)
+        failed, result = call("set_dashboard", {"metrics": [{"nutrient": "sodium", "size": "hero"}], "targets": {"sodium": 1800}})
+        self.assertEqual((failed, result["dashboard"], result["targets"]), (False, [{"nutrient": "sodium", "size": "hero"}], {"sodium": 1800}))
 
     def test_no_matches_is_an_empty_list_with_advice(self):
         result = self.rpc("tools/call", {"name": "search_foods", "arguments": {"query": "zzz"}})[1]["result"]

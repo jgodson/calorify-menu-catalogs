@@ -2,13 +2,13 @@
 
 A small self-hosted food log. Tell your AI agent what you ate, and see your day on a web page. The server keeps the log, looks foods up and does the maths. It has no AI in it: any agent that speaks MCP can use it.
 
-- **MCP** at `/mcp`: search foods, look up barcodes, log, correct, undo, record weight, set targets, read history.
-- **Web page** at `/`: today, trends and your foods, on a phone or computer.
+- **MCP** at `/mcp`: search foods, look up barcodes, log, correct, undo, record weight, set targets, change the dashboard, read history.
+- **Web page** at `/`: your dashboard, meals, trends, the day's receipt and your foods, on a phone or computer.
 - **Food lookup**: your own foods first, then restaurant menus, common whole foods and Open Food Facts.
 - **Restaurant menus** under Settings: also served as catalogues the Calorify iPhone app can subscribe to.
 - **Several people**: each has their own log, weight and targets. Saved foods and menus are shared.
 - **Chat**: say what you ate on the web page, in the iPhone app or to Siri, and your own agent logs it.
-- **Phone sync** at `/api/sync`: the Calorify iPhone app and this server keep the same food log, weights and targets. The app also sends weight, nutrition and exercise calories from Apple Health.
+- **Phone sync** at `/api/sync`: the Calorify iPhone app and this server keep the same food log, weights, targets, dashboard and weight unit. The app also sends weight, nutrition and exercise calories from Apple Health.
 
 > **Personal use.** This repository contains code only. Menu data and your log stay on your own server and are never committed here. Run it on your home network or behind a VPN.
 
@@ -55,6 +55,16 @@ In Calorify, open **Settings → Your Server** and enter the server's address an
 If the same food was changed in both places, a deletion wins, and otherwise the newest edit does. Totals from Apple Health can be deleted here but not edited, because the phone would put them back. Apps that write nutrition to Apple Health appear as one total per app per day, so log each food in one place or it counts twice.
 
 If the app adds exercise or Apple Health active energy to the calorie budget, those calories come along, so "calories left" is the same everywhere. That's switched on in the app, and only goes from the phone to the server.
+
+## Your dashboard
+
+Choose what Today shows with **Customize**, on the web page or in the app: any nutrient, in any order, as the one big Hero card, a Featured tile or a Compact row, each with an optional target. Trends shows a chart for each one, and the receipt lists them. The choice syncs, so the app, the web page and your agent all see the same dashboard. If it was changed in both places between syncs, the server's wins.
+
+The web page saves it with `PUT /api/dashboard`, sending `{"metrics": [{"nutrient": "protein", "size": "hero"}, ...], "targets": {"protein": 120}}`. Targets are optional there and stay in their own place, so changing them never rewrites past days. Until someone chooses, the dashboard is the app's: Calories as the hero, Protein, Sodium and Fibre featured, and Carbs and Fat compact.
+
+## Weight in kg or lb
+
+Each person chooses under **Settings** on the web page or in the app, and the choice syncs the same way as the dashboard. Weights are always stored in kg, so switching never changes them. The web page saves it with `PUT /api/settings`, sending `{"weight_unit": "lb"}`, and your agent sees it as `weightUnit` in `get_day`.
 
 ## Restaurant menus
 
