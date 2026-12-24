@@ -627,7 +627,7 @@ function weightChart(history, title) {
 
 // MARK: Chat. The person's own agent answers, and logs what they ate.
 
-const chat = { turns: [], card: null, photo: null, sentPhotos: new Map(), following: null, typing: null };
+const chat = { turns: [], connected: false, open: false, root: null, fab: null, panel: null, list: null, words: null, photo: null, sentPhotos: new Map(), following: null };
 
 function previewPhoto(src, onRemove = null) {
   openDialog("Photo", null, (close) => h("div", { class: "form" },
@@ -670,9 +670,110 @@ function chatTurn(turn) {
 }
 
 function showTurns() {
-  const list = chat.card.querySelector("ol"), shown = chat.turns.slice(-3);
-  list.replaceChildren(...shown.map(chatTurn));
-  list.hidden = !shown.length;
+  if (!chat.list) return;
+  const shown = chat.turns.slice(-20);
+  if (shown.length) {
+    chat.list.replaceChildren(...shown.map(chatTurn));
+  } else {
+    chat.list.replaceChildren(h("li", { class: "chat-hint" },
+      h("p", { class: "soft small" }, "Say what you ate or add a photo of a nutrition label. Fix mistakes the same way: “actually it was a large”.")));
+  }
+  chat.list.scrollTop = chat.list.scrollHeight;
+  if (chat.fab) chat.fab.classList.toggle("busy", chat.turns.some(({ state }) => state === "waiting"));
+}
+
+function setChatOpen(open) {
+  const wasOpen = chat.open;
+  chat.open = Boolean(open && chat.connected);
+  if (!chat.panel || !chat.fab) return;
+  chat.panel.hidden = !chat.open;
+  chat.fab.setAttribute("aria-expanded", String(chat.open));
+  chat.fab.hidden = chat.open || !chat.connected;
+  if (chat.open) {
+    showTurns();
+    if (!wasOpen) chat.words?.focus();
+  }
+}
+
+function ensureChatWidget() {
+  if (chat.root) return;
+  const words = h("textarea", { rows: 1, maxlength: 4000, "aria-label": "What did you eat?", placeholder: "Had a medium latte…", enterkeyhint: "send" });
+  const file = h("input", { type: "file", accept: "image/*", class: "file", "aria-label": "Add a photo" });
+  const attached = h("div", { class: "attached", hidden: true }), problem = h("p", { class: "error", role: "alert" }), send = h("button", { class: "button main" }, "Send");
+  const grow = () => { words.style.height = "auto"; words.style.height = `${Math.min(words.scrollHeight + 4, 140)}px`; };
+  const attach = (photo) => {
+    chat.photo = photo;
+    file.value = "";
+    attached.hidden = !photo;
+    attached.replaceChildren(...(photo ? [
+      h("div", { class: "thumb-wrap" },
+        h("button", { class: "thumb-btn", type: "button", "aria-label": "Preview attached photo", onclick: () => previewPhoto(photo, () => attach(null)) },
+          h("img", { src: photo, alt: "Attached photo preview" })),
+        h("button", { class: "thumb-x", type: "button", "aria-label": "Remove photo", onclick: () => attach(null) }, "✕")),
+      h("div", { class: "attached-meta" }, h("strong", {}, "Photo attached"), h("small", {}, "Click to preview")),
+      h("button", { class: "link warn-link", type: "button", onclick: () => attach(null) }, "Remove"),
+    ] : []));
+  };
+  file.addEventListener("change", () => { if (file.files[0]) attempt(null, async () => { problem.textContent = ""; attach(await shrink(file.files[0])); }, problem); });
+  words.addEventListener("input", grow);
+  words.addEventListener("keydown", (event) => { if (event.key === "Enter" && !event.shiftKey && !event.isComposing) { event.preventDefault(); if (!send.disabled) form.requestSubmit(); } });
+  let attemptId = null; // kept after a failed send, so trying again can't log it twice
+  const form = h("form", { class: "chat-form", onsubmit: (event) => {
+    event.preventDefault();
+    problem.textContent = "";
+    const body = { text: words.value.trim(), photo: chat.photo || undefined };
+    if (!body.text && !body.photo) return words.focus();
+    const same = attemptId && attemptId.text === body.text && attemptId.photo === body.photo;
+    if (!same) attemptId = { ...body, id: Array.from(crypto.getRandomValues(new Uint8Array(12)), (byte) => byte.toString(16).padStart(2, "0")).join("") };
+    attempt(send, async () => {
+      const sentPhoto = attemptId.photo;
+      const turn = await api("POST", "/api/chat", attemptId);
+      attemptId = null;
+      if (sentPhoto) chat.sentPhotos.set(turn.id, sentPhoto);
+      words.value = "";
+      grow();
+      attach(null);
+      chat.turns = [...chat.turns.filter(({ id }) => id !== turn.id), turn];
+      showTurns();
+      follow(turn.id);
+    }, problem);
+  } }, attached, problem, h("div", { class: "compose" }, words, h("label", { class: "button" }, "Photo", file), send));
+
+  const list = h("ol", { class: "chat-turns", "aria-live": "polite" });
+  const panel = h("section", { class: "chat-popup chat", role: "dialog", "aria-label": "What did you eat?", hidden: true },
+    h("header", { class: "chat-head" },
+      h("h2", {}, "What did you eat?"),
+      h("button", { class: "round small-round", type: "button", "aria-label": "Close chat", onclick: () => setChatOpen(false) }, "✕")),
+    list, form);
+  const bubble = s("svg", { viewBox: "0 0 24 24", width: 20, height: 20, "aria-hidden": "true" },
+    s("path", { fill: "currentColor", d: "M4 4h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H9l-5 4v-4H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2Z" }));
+  const fab = h("button", { class: "chat-fab", type: "button", "aria-label": "What did you eat?", "aria-expanded": "false", hidden: true, onclick: () => setChatOpen(true) },
+    bubble, h("span", {}, "What did you eat?"));
+  const root = h("div", { class: "chat-widget" }, panel, fab);
+  document.body.append(root);
+  Object.assign(chat, { root, fab, panel, list, words });
+}
+
+function removeChatWidget() {
+  chat.root?.remove();
+  Object.assign(chat, { turns: [], connected: false, open: false, root: null, fab: null, panel: null, list: null, words: null, photo: null, following: null });
+}
+
+function updateChatWidget(talk) {
+  chat.connected = Boolean(talk?.connected);
+  chat.turns = talk?.turns || [];
+  if (!chat.connected) {
+    if (chat.root) {
+      setChatOpen(false);
+      chat.fab.hidden = true;
+    }
+    return;
+  }
+  ensureChatWidget();
+  showTurns();
+  setChatOpen(chat.open);
+  const waiting = chat.turns.find(({ state }) => state === "waiting");
+  if (waiting) follow(waiting.id);
 }
 
 /** Waits for an answer without holding up the page, then brings the day up to date. */
@@ -689,65 +790,17 @@ async function follow(id) {
         await new Promise((done) => setTimeout(done, 3000));
         continue;
       }
+      chat.turns = [...chat.turns.filter((item) => item.id !== turn.id), turn];
+      showTurns();
       if (turn.state !== "waiting") break;
     }
   } finally { chat.following = null; }
   if (!document.querySelector("dialog")) await draw();
 }
 
-function chatCard({ turns }) {
-  chat.turns = turns;
-  if (!chat.card) {
-    const words = h("textarea", { rows: 1, maxlength: 4000, "aria-label": "What did you eat?", placeholder: "Had a medium latte…", enterkeyhint: "send" });
-    const file = h("input", { type: "file", accept: "image/*", class: "file", "aria-label": "Add a photo" });
-    const attached = h("div", { class: "attached", hidden: true }), problem = h("p", { class: "error", role: "alert" }), send = h("button", { class: "button main" }, "Send");
-    const grow = () => { words.style.height = "auto"; words.style.height = `${Math.min(words.scrollHeight + 4, 160)}px`; };
-    const attach = (photo) => {
-      chat.photo = photo;
-      file.value = "";
-      attached.hidden = !photo;
-      attached.replaceChildren(...(photo ? [
-        h("div", { class: "thumb-wrap" },
-          h("button", { class: "thumb-btn", type: "button", "aria-label": "Preview attached photo", onclick: () => previewPhoto(photo, () => attach(null)) },
-            h("img", { src: photo, alt: "Attached photo preview" })),
-          h("button", { class: "thumb-x", type: "button", "aria-label": "Remove photo", onclick: () => attach(null) }, "✕")),
-        h("div", { class: "attached-meta" }, h("strong", {}, "Photo attached"), h("small", {}, "Click to preview")),
-        h("button", { class: "link warn-link", type: "button", onclick: () => attach(null) }, "Remove"),
-      ] : []));
-    };
-    file.addEventListener("change", () => { if (file.files[0]) attempt(null, async () => { problem.textContent = ""; attach(await shrink(file.files[0])); }, problem); });
-    words.addEventListener("input", grow);
-    words.addEventListener("keydown", (event) => { if (event.key === "Enter" && !event.shiftKey && !event.isComposing) { event.preventDefault(); if (!send.disabled) form.requestSubmit(); } });
-    let attemptId = null; // kept after a failed send, so trying again can't log it twice
-    const form = h("form", { onsubmit: (event) => {
-      event.preventDefault();
-      problem.textContent = "";
-      const body = { text: words.value.trim(), photo: chat.photo || undefined };
-      if (!body.text && !body.photo) return words.focus();
-      const same = attemptId && attemptId.text === body.text && attemptId.photo === body.photo;
-      if (!same) attemptId = { ...body, id: Array.from(crypto.getRandomValues(new Uint8Array(12)), (byte) => byte.toString(16).padStart(2, "0")).join("") };
-      attempt(send, async () => {
-        const sentPhoto = attemptId.photo;
-        const turn = await api("POST", "/api/chat", attemptId);
-        attemptId = null;
-        if (sentPhoto) chat.sentPhotos.set(turn.id, sentPhoto);
-        words.value = "";
-        grow();
-        attach(null);
-        chat.turns = [...chat.turns.filter(({ id }) => id !== turn.id), turn];
-        showTurns();
-        follow(turn.id);
-      }, problem);
-    } }, h("div", { class: "compose" }, words, h("label", { class: "button" }, "Photo", file), send), attached, problem);
-    chat.card = h("section", { class: "card chat" }, h("h2", {}, "What did you eat?"), h("ol", { "aria-live": "polite" }), form);
-  }
-  showTurns();
-  // Moving the card onto the redrawn page takes the cursor out of it; draw() puts it back.
-  chat.typing = chat.card.contains(document.activeElement) ? document.activeElement : null;
-  const waiting = turns.find(({ state }) => state === "waiting");
-  if (waiting) follow(waiting.id);
-  return chat.card;
-}
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape" && chat.open && !document.querySelector("dialog")) setChatOpen(false);
+});
 
 // MARK: Pages
 
@@ -905,11 +958,10 @@ function dayBar(day, page) {
 async function todayPage(wanted) {
   const day = await getDay(wanted);
   const [week, month] = await Promise.all([api("GET", `/api/history?from=${addDays(day.day, -6)}&to=${day.day}`), api("GET", `/api/history?from=${addDays(day.day, -29)}&to=${day.day}`)]);
-  const talk = day.day === day.today ? await api("GET", "/api/chat") : {};
   return [
     dayBar(day, "today"),
     h("div", { class: "columns" },
-      h("div", { class: "stack" }, dashboard(day), talk.connected ? chatCard(talk) : null,
+      h("div", { class: "stack" }, dashboard(day),
         h("button", { class: "button main", onclick: () => addFood(day.day) }, "Add food"), weightCard(day)),
       h("div", { class: "stack wide-only" }, caloriesChart(week, "Calories, last 7 days", day.today), weightChart(month, "Weight, last 30 days"))),
   ];
@@ -1149,7 +1201,7 @@ async function showLogin() {
   const mine = ++drawing;
   document.querySelectorAll("dialog").forEach((dialog) => dialog.close());
   $("top").hidden = true;
-  Object.assign(chat, { turns: [], card: null, photo: null });
+  removeChatWidget();
   if (document.querySelector(".login form")) return;
   if ((await api("GET", "/api/setup").catch(() => ({}))).needed) return showSetup();
   if (mine !== drawing) return;
@@ -1187,8 +1239,11 @@ async function draw(moved = false) {
   const mine = ++drawing, [, page = "today", detail] = location.hash.split("/");
   try {
     if (!Object.keys(nutrients).length) nutrients = await api("GET", "/api/nutrients");
-    const content = await (page === "trends" ? trendsPage() : page === "foods" ? foodsPage() : page === "settings" ? settingsPage() : page === "menus" ? menusPage()
-      : page === "meals" ? mealsPage(detail) : todayPage(detail));
+    const [content, talk] = await Promise.all([
+      page === "trends" ? trendsPage() : page === "foods" ? foodsPage() : page === "settings" ? settingsPage() : page === "menus" ? menusPage()
+        : page === "meals" ? mealsPage(detail) : todayPage(detail),
+      api("GET", "/api/chat").catch((error) => { if (error instanceof SignedOut) throw error; return null; }),
+    ]);
     if (mine !== drawing) return;
     // Opened details stay open when the page refreshes itself.
     const open = moved ? [] : [...$("main").querySelectorAll("details")].map((item) => item.open);
@@ -1203,8 +1258,7 @@ async function draw(moved = false) {
       if (["today", "meals"].includes(link.dataset.page)) link.href = `#/${link.dataset.page}${shownDay ? `/${shownDay}` : ""}`;
     });
     $("main").replaceChildren(...content);
-    if (chat.typing?.isConnected) chat.typing.focus({ preventScroll: true });
-    chat.typing = null;
+    if (talk) updateChatWidget(talk);
     [...$("main").querySelectorAll("details")].forEach((item, index) => { item.open = Boolean(open[index]); });
     if (moved) scrollTo(0, 0);
   } catch (error) {
