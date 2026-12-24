@@ -412,7 +412,7 @@ def make_handler(store: Store, config: Config, journal: Journal | None = None, a
     return Handler
 
 
-WEB_CSP = ("default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self'; connect-src 'self'; "
+WEB_CSP = ("default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self' data:; connect-src 'self'; "
            "base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
 
 

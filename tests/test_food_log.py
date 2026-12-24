@@ -433,6 +433,39 @@ class PeopleTests(LogTestCase):
         ref = self.sam.save_food(BAR)["ref"]
         self.assertEqual(self.finder.for_person(self.alex).search("oat bar")["foods"][0]["ref"], ref)
 
+    def test_saved_foods_sync_both_ways_and_share_across_people(self):
+        saved = self.sam.save_food(BAR)
+        server_id = "server:" + saved["ref"].removeprefix("my:")
+        pull = self.alex.changes(0)
+        self.assertEqual([food["id"] for food in pull["foods"]], [server_id])
+        self.assertEqual(pull["foods"][0]["calories"], 200)
+        self.assertFalse(pull["chat"])
+
+        # Phone pushes a new food and edits the server's saved food.
+        phone_food = {
+            "id": "food:11111111-1111-1111-1111-111111111111", "name": "Trail Mix", "brand": "Home",
+            "serving_description": "1 handful (30 g)", "serving_grams": 30, "calories": 150,
+            "nutrients": {"protein": 5, "total_fat": 10}, "source": "Calorify app",
+        }
+        reply = self.alex.sync({"foods": [phone_food, {**BAR, "id": server_id, "calories": 210}]})
+        self.assertEqual((reply["saved"], reply["skipped"]), (2, []))
+
+        # Both people see the new food and edit; re-sending identical data creates no duplicate.
+        next_pull = self.sam.changes(pull["cursor"])
+        by_id = {food["id"]: food for food in next_pull["foods"]}
+        self.assertEqual(by_id[phone_food["id"]]["name"], "Trail Mix")
+        self.assertEqual(by_id[server_id]["calories"], 210)
+        self.alex.sync({"foods": [phone_food]})
+        self.assertEqual(len(self.sam.saved_foods()), 2)
+
+        # Archiving from the phone propagates as a deletion and keeps it archived.
+        self.sam.sync({"deleted": {"foods": [phone_food["id"]]}})
+        gone = self.alex.changes(next_pull["cursor"])
+        self.assertEqual(gone["deleted"]["foods"], [phone_food["id"]])
+        self.assertEqual(len(self.sam.saved_foods()), 1)
+        self.alex.sync({"foods": [{**phone_food, "calories": 160}]})
+        self.assertEqual(len(self.sam.saved_foods()), 1, "Archived food stays archived")
+
 
 class SearchTests(LogTestCase):
     def names(self, query, **options):
@@ -589,6 +622,7 @@ class ServerTests(ServerTestCase):
                 return response.read().decode("latin-1"), response.headers
         page, headers = fetch("/")
         self.assertIn("default-src 'none'", headers["Content-Security-Policy"])
+        self.assertIn("img-src 'self' data:", headers["Content-Security-Policy"])
         self.assertNotRegex(page, r"<style|style=|<script(?![^>]*src=)| on[a-z]+=")  # the policy would block these
         for path in re.findall(r'(?:href|src)="(/[^"#]+)"', page):
             with self.subTest(path=path):

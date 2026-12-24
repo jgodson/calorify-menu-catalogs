@@ -627,7 +627,15 @@ function weightChart(history, title) {
 
 // MARK: Chat. The person's own agent answers, and logs what they ate.
 
-const chat = { turns: [], card: null, photo: null, following: null, typing: null };
+const chat = { turns: [], card: null, photo: null, sentPhotos: new Map(), following: null, typing: null };
+
+function previewPhoto(src, onRemove = null) {
+  openDialog("Photo", null, (close) => h("div", { class: "form" },
+    h("img", { class: "photo-full", src, alt: "Attached photo" }),
+    h("div", { class: "actions" },
+      onRemove ? h("button", { class: "button warn", type: "button", onclick: () => { onRemove(); close(); } }, "Remove") : h("span"),
+      h("button", { class: "button main", type: "button", onclick: close }, "Done"))));
+}
 
 /** Shrinks a photo so it uploads quickly; labels stay readable at this size. */
 async function shrink(file) {
@@ -647,8 +655,14 @@ function chatTurn(turn) {
     toast(`Deleted ${entry.name}`, "Undo", () => attempt(null, async () => { await api("POST", `/api/entries/${entry.id}/restore`); draw(); }));
     await draw();
   }) }, "Undo");
+  const sentPhoto = turn.photo ? chat.sentPhotos.get(turn.id) : null;
   return h("li", {},
-    h("p", { class: "said" }, turn.photo ? h("span", { class: "tag" }, "Photo") : null, turn.text),
+    h("div", { class: "said" },
+      sentPhoto
+        ? h("button", { class: "said-photo", type: "button", "aria-label": "View sent photo", onclick: () => previewPhoto(sentPhoto) },
+            h("img", { src: sentPhoto, alt: "Sent photo" }))
+        : turn.photo ? h("span", { class: "tag" }, "Photo") : null,
+      turn.text ? h("span", {}, turn.text) : null),
     h("div", { class: "answer" },
       turn.state === "waiting" ? h("p", { class: "soft" }, "Working on it…") : turn.error ? h("p", { class: "error" }, turn.error) : h("p", {}, turn.reply),
       turn.logged.map((entry) => h("div", { class: "logged" }, h("span", {}, entry.name, entry.estimate ? h("span", { class: "tag" }, "estimate") : null, h("small", {}, portion(entry))),
@@ -686,13 +700,20 @@ function chatCard({ turns }) {
   if (!chat.card) {
     const words = h("textarea", { rows: 1, maxlength: 4000, "aria-label": "What did you eat?", placeholder: "Had a medium latte…", enterkeyhint: "send" });
     const file = h("input", { type: "file", accept: "image/*", class: "file", "aria-label": "Add a photo" });
-    const attached = h("p", { class: "small", hidden: true }), problem = h("p", { class: "error", role: "alert" }), send = h("button", { class: "button main" }, "Send");
+    const attached = h("div", { class: "attached", hidden: true }), problem = h("p", { class: "error", role: "alert" }), send = h("button", { class: "button main" }, "Send");
     const grow = () => { words.style.height = "auto"; words.style.height = `${Math.min(words.scrollHeight + 4, 160)}px`; };
     const attach = (photo) => {
       chat.photo = photo;
       file.value = "";
       attached.hidden = !photo;
-      attached.replaceChildren(...(photo ? ["Photo added. ", h("button", { class: "link", type: "button", onclick: () => attach(null) }, "Remove")] : []));
+      attached.replaceChildren(...(photo ? [
+        h("div", { class: "thumb-wrap" },
+          h("button", { class: "thumb-btn", type: "button", "aria-label": "Preview attached photo", onclick: () => previewPhoto(photo, () => attach(null)) },
+            h("img", { src: photo, alt: "Attached photo preview" })),
+          h("button", { class: "thumb-x", type: "button", "aria-label": "Remove photo", onclick: () => attach(null) }, "✕")),
+        h("div", { class: "attached-meta" }, h("strong", {}, "Photo attached"), h("small", {}, "Click to preview")),
+        h("button", { class: "link warn-link", type: "button", onclick: () => attach(null) }, "Remove"),
+      ] : []));
     };
     file.addEventListener("change", () => { if (file.files[0]) attempt(null, async () => { problem.textContent = ""; attach(await shrink(file.files[0])); }, problem); });
     words.addEventListener("input", grow);
@@ -706,8 +727,10 @@ function chatCard({ turns }) {
       const same = attemptId && attemptId.text === body.text && attemptId.photo === body.photo;
       if (!same) attemptId = { ...body, id: Array.from(crypto.getRandomValues(new Uint8Array(12)), (byte) => byte.toString(16).padStart(2, "0")).join("") };
       attempt(send, async () => {
+        const sentPhoto = attemptId.photo;
         const turn = await api("POST", "/api/chat", attemptId);
         attemptId = null;
+        if (sentPhoto) chat.sentPhotos.set(turn.id, sentPhoto);
         words.value = "";
         grow();
         attach(null);

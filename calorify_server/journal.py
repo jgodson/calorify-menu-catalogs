@@ -112,6 +112,23 @@ CREATE TABLE dashboards (person TEXT PRIMARY KEY, metrics TEXT NOT NULL, updated
 """, """
 -- Each person's preferences, such as showing weight in kg or lb. Weights themselves are always kept in kg.
 CREATE TABLE settings (person TEXT PRIMARY KEY, weight_unit TEXT, updated_at TEXT NOT NULL);
+""", """
+-- Sync saved foods two ways with phones. Saved foods are shared, so their change rows use person = ''.
+ALTER TABLE foods ADD COLUMN external_id TEXT;
+CREATE UNIQUE INDEX foods_external_id ON foods (external_id) WHERE external_id IS NOT NULL;
+INSERT INTO changes (person, kind, record) SELECT '', 'foods', COALESCE(external_id, 'server:' || id) FROM foods;
+CREATE TRIGGER foods_insert_change AFTER INSERT ON foods BEGIN
+    DELETE FROM changes WHERE person = '' AND kind = 'foods' AND record = COALESCE(NEW.external_id, 'server:' || NEW.id);
+    INSERT INTO changes (person, kind, record) VALUES ('', 'foods', COALESCE(NEW.external_id, 'server:' || NEW.id));
+END;
+CREATE TRIGGER foods_update_change AFTER UPDATE ON foods BEGIN
+    DELETE FROM changes WHERE person = '' AND kind = 'foods' AND record = COALESCE(NEW.external_id, 'server:' || NEW.id);
+    INSERT INTO changes (person, kind, record) VALUES ('', 'foods', COALESCE(NEW.external_id, 'server:' || NEW.id));
+END;
+CREATE TRIGGER foods_delete_change AFTER DELETE ON foods BEGIN
+    DELETE FROM changes WHERE person = '' AND kind = 'foods' AND record = COALESCE(OLD.external_id, 'server:' || OLD.id);
+    INSERT INTO changes (person, kind, record) VALUES ('', 'foods', COALESCE(OLD.external_id, 'server:' || OLD.id));
+END;
 """]
 
 
@@ -632,14 +649,14 @@ class Journal:
         deleted = body.get("deleted", {})
         if not isinstance(deleted, dict):
             raise LogError("deleted must be an object.")
-        lists = [part.get(key, []) for part in (body, deleted) for key in ("entries", "weights")]
+        lists = [part.get(key, []) for part in (body, deleted) for key in ("entries", "weights", "foods")]
         if not all(isinstance(items, list) and len(items) <= MAX_SYNC_RECORDS for items in lists):
-            raise LogError(f"entries, weights, deleted.entries and deleted.weights must be lists of up to {MAX_SYNC_RECORDS}.")
-        entries, weights, gone_entries, gone_weights = lists
+            raise LogError(f"entries, weights, foods and their deleted lists must each hold at most {MAX_SYNC_RECORDS} items.")
+        entries, weights, foods, gone_entries, gone_weights, gone_foods = lists
         exercise = body.get("exercise", [])
         if not isinstance(exercise, list) or len(exercise) > MAX_SYNC_RECORDS:
             raise LogError(f"exercise must be a list of up to {MAX_SYNC_RECORDS} days.")
-        if not all(isinstance(item, str) for item in [*gone_entries, *gone_weights]):
+        if not all(isinstance(item, str) for item in [*gone_entries, *gone_weights, *gone_foods]):
             raise LogError("Deleted records are named by id.")
 
         skipped, saved = [], 0
@@ -653,6 +670,11 @@ class Journal:
                 db.executemany(f"{remove} WHERE person = ? AND id = ?{keep}",
                                [((utc_now(),) if table == "entries" else ()) + (self.person, record.removeprefix(SERVER_ID))
                                 for record in gone if record.startswith(SERVER_ID)])
+            now = utc_now()
+            db.executemany("UPDATE foods SET archived_at = ?, updated_at = ? WHERE external_id = ? AND archived_at IS NULL",
+                           [(now, now, record) for record in gone_foods if not record.startswith(SERVER_ID)])
+            db.executemany("UPDATE foods SET archived_at = ?, updated_at = ? WHERE id = ? AND archived_at IS NULL",
+                           [(now, now, record.removeprefix(SERVER_ID)) for record in gone_foods if record.startswith(SERVER_ID)])
             for table, items, read in (("entries", entries, self._phone_entry), ("weights", weights, self._phone_weight)):
                 for item in items:
                     try:
@@ -668,6 +690,13 @@ class Journal:
                     db.execute(f"INSERT INTO {table} ({', '.join(row)}) VALUES ({', '.join('?' * len(row))}) "
                                f"ON CONFLICT (person, external_id) DO UPDATE SET {changes}", list(row.values()))
                     saved += 1
+            for item in foods:
+                try:
+                    row = self._phone_food(item)
+                except LogError as error:
+                    skipped.append({"id": item.get("id") if isinstance(item, dict) else None, "reason": str(error)})
+                    continue
+                saved += self._save_food_from_phone(db, row)
             for item in exercise:
                 try:
                     if not isinstance(item, dict) or not item.get("day"):
@@ -681,7 +710,53 @@ class Journal:
                 if calories:
                     db.execute("INSERT INTO exercise (person, day, calories) VALUES (?, ?, ?)", (self.person, day, calories))
                 saved += 1
-        return {"saved": saved, "deleted": len(gone_entries) + len(gone_weights), "skipped": skipped}
+        return {"saved": saved, "deleted": len(gone_entries) + len(gone_weights) + len(gone_foods), "skipped": skipped}
+
+    def _save_food_from_phone(self, db: sqlite3.Connection, row: dict) -> int:
+        """Inserts or updates a saved food from the phone. An archived food stays archived."""
+        external_id = row["external_id"]
+        if external_id.startswith(SERVER_ID):
+            rows = self.rows("SELECT * FROM foods WHERE id = ?", external_id.removeprefix(SERVER_ID))
+            if not rows or rows[0]["archived_at"]:
+                return 0
+            before = rows[0]
+            changed = self._food_diff(before, row)
+            if changed:
+                changed["updated_at"] = utc_now()
+                db.execute(f"UPDATE foods SET {', '.join(f'{key} = ?' for key in changed)} WHERE id = ?",
+                           [*changed.values(), before["id"]])
+            return 1
+        rows = self.rows("SELECT * FROM foods WHERE external_id = ?", external_id)
+        if rows:
+            if rows[0]["archived_at"]:
+                return 0
+            before = rows[0]
+            changed = self._food_diff(before, row)
+            if changed:
+                changed["updated_at"] = utc_now()
+                db.execute(f"UPDATE foods SET {', '.join(f'{key} = ?' for key in changed)} WHERE id = ?",
+                           [*changed.values(), before["id"]])
+            return 1
+        now = utc_now()
+        full = {"id": uuid.uuid4().hex[:12], "created_at": now, **row}
+        db.execute(f"INSERT INTO foods ({', '.join(full)}) VALUES ({', '.join('?' * len(full))})", list(full.values()))
+        return 1
+
+    @staticmethod
+    def _food_diff(before: sqlite3.Row, row: dict) -> dict:
+        changed = {key: row[key] for key in ("name", "brand", "barcode", "aliases", "serving_description", "estimate")
+                   if row[key] != before[key]}
+        for key in ("serving_grams", "serving_millilitres"):
+            old, new = before[key], row[key]
+            if (old is None) != (new is None) or (old is not None and abs(old - new) > 0.001):
+                changed[key] = new
+        if abs(row["calories"] - before["calories"]) > 0.001:
+            changed["calories"] = row["calories"]
+        if json.loads(row["nutrients"]) != {key: round(value, 3) for key, value in json.loads(before["nutrients"]).items()}:
+            changed["nutrients"] = row["nutrients"]
+        if row["source"] is not None and row["source"] != before["source"]:
+            changed["source"] = row["source"]
+        return changed
 
     def _change_from_phone(self, table: str, row: dict) -> int:
         """Applies the phone's edit to a food logged here, keeping what the phone doesn't know, such as its source."""
@@ -718,16 +793,26 @@ class Journal:
             if since > (newest[0]["seq"] if newest else 0):
                 since = 0
             full = full or since == 0
-            found = self.rows("SELECT * FROM changes WHERE person = ? AND seq > ? ORDER BY seq LIMIT ?",
+            found = self.rows("SELECT * FROM changes WHERE (person = ? OR person = '') AND seq > ? ORDER BY seq LIMIT ?",
                               self.person, since, limit + 1)
             page = found[:limit]
-            result: dict = {"entries": [], "weights": [], "deleted": {"entries": [], "weights": []}, "from": since,
-                            "cursor": page[-1]["seq"] if page else since, "more": len(found) > limit,
+            result: dict = {"entries": [], "weights": [], "foods": [], "deleted": {"entries": [], "weights": [], "foods": []},
+                            "from": since, "cursor": page[-1]["seq"] if page else since, "more": len(found) > limit,
                             "targets": self.targets(self.day()), "dashboard": self.saved_dashboard(),
-                            "weight_unit": self.saved_weight_unit(), "zone": self.zone.key}
+                            "weight_unit": self.saved_weight_unit(), "zone": self.zone.key,
+                            "chat": bool(self.rows("SELECT 1 FROM agents WHERE person = ?", self.person))}
             for change in page:
                 kind, record = change["kind"], change["record"]
                 column, value = ("id", record.removeprefix(SERVER_ID)) if record.startswith(SERVER_ID) else ("external_id", record)
+                if kind == "foods":
+                    rows = self.rows(f"SELECT * FROM foods WHERE {column} = ?", value)
+                    if not rows and full:
+                        continue
+                    if not rows or rows[0]["archived_at"]:
+                        result["deleted"]["foods"].append(record)
+                    else:
+                        result["foods"].append({"id": record, **self._food_for_phone(rows[0])})
+                    continue
                 rows = self.rows(f"SELECT * FROM {kind} WHERE person = ? AND {column} = ?", self.person, value)
                 if not rows and full:
                     continue
@@ -736,6 +821,16 @@ class Journal:
                 else:
                     result[kind].append({"id": record, **(self._entry_for_phone if kind == "entries" else self._weight_for_phone)(rows[0])})
         return result
+
+    @staticmethod
+    def _food_for_phone(row: sqlite3.Row) -> dict:
+        return {
+            "name": row["name"], "brand": row["brand"], "barcode": row["barcode"],
+            "aliases": json.loads(row["aliases"]), "serving_description": row["serving_description"],
+            "serving_grams": row["serving_grams"], "serving_millilitres": row["serving_millilitres"],
+            "calories": row["calories"], "nutrients": json.loads(row["nutrients"]),
+            "source": row["source"], "estimate": bool(row["estimate"]), "updated_at": whole_seconds(row["updated_at"]),
+        }
 
     @staticmethod
     def _entry_for_phone(row: sqlite3.Row) -> dict:
@@ -784,6 +879,15 @@ class Journal:
             "external_id": text(item.get("id"), "id", 300, required=True),
             "day": measured.astimezone(self.zone).date().isoformat(), "measured_at": measured.isoformat(),
             "kg": number(item.get("kg"), "kg", minimum=20, maximum=500), "source": text(item.get("source"), "source"),
+        }
+
+    def _phone_food(self, item: object) -> dict:
+        if not isinstance(item, dict):
+            raise LogError("Each food must be an object.")
+        return {
+            "external_id": text(item.get("id"), "id", 300, required=True),
+            **self.food_values(item),
+            "updated_at": utc_now(),
         }
 
     # MARK: Reading
