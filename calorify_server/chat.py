@@ -116,17 +116,29 @@ class Chat:
         rows = self.journal.rows("SELECT * FROM agents WHERE person = ?", person)
         return {"url": rows[0]["url"], "model": rows[0]["model"], "hasKey": bool(rows[0]["key"])} if rows else None
 
-    def connect(self, person: str, details: dict) -> dict:
-        """Checks that the agent answers, then remembers it."""
-        if not self.journal.rows("SELECT 1 FROM people WHERE id = ?", person):
-            raise LogError("No person with that id.")
-        url, model = agent_url(details.get("url")), text(details.get("model"), "model")
-        key = str(details.get("key") or "").strip() or None
+    def _key_for(self, person: str, url: str, raw_key: object) -> str | None:
+        key = str(raw_key or "").strip() or None
         if key and (len(key) > 1000 or not key.isascii() or not key.isprintable()):
             raise LogError("That key has characters a key can't have.")
         current = self.journal.rows("SELECT * FROM agents WHERE person = ?", person)
         if not key and current and current[0]["url"] == url:
             key = current[0]["key"]  # kept, but never sent to a different address
+        return key
+
+    def models(self, person: str, details: dict) -> dict:
+        """Lists models offered by an agent at the given address and key."""
+        if not self.journal.rows("SELECT 1 FROM people WHERE id = ?", person):
+            raise LogError("No person with that id.")
+        url = agent_url(details.get("url"))
+        key = self._key_for(person, url, details.get("key"))
+        return {"models": self._models(url, key)}
+
+    def connect(self, person: str, details: dict) -> dict:
+        """Checks that the agent answers, then remembers it."""
+        if not self.journal.rows("SELECT 1 FROM people WHERE id = ?", person):
+            raise LogError("No person with that id.")
+        url, model = agent_url(details.get("url")), text(details.get("model"), "model")
+        key = self._key_for(person, url, details.get("key"))
         models = self._models(url, key)
         if not model:
             if len(models) != 1:

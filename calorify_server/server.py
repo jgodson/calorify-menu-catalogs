@@ -264,6 +264,8 @@ def make_handler(store: Store, config: Config, journal: Journal | None = None, a
                 case ("POST", "people", person, "tokens"):
                     body = self.read_json()
                     return access.add_token(person, body.get("label"), body.get("manage"))
+                case ("POST", "people", person, "agent", "models"):
+                    return chat.models(person, self.read_json())
                 case ("PUT", "people", person, "agent"):
                     return chat.connect(person, self.read_json())
                 case ("DELETE", "people", person, "agent"):

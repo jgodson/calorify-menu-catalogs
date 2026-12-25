@@ -210,3 +210,18 @@ class ChatTests(test_food_log.ServerTestCase):
         with self.assertRaises(urllib.error.HTTPError) as err:
             urllib.request.urlopen(req)
         self.assertEqual(err.exception.code, 404)
+
+    def test_models_endpoint_lists_available_models_and_reuses_saved_key_for_same_url(self):
+        status, reply, _ = self.request("POST", f"/api/people/{self.sam}/agent/models", {"url": f"{self.agent.root}/v1", "key": KEY})
+        self.assertEqual((status, reply), (200, {"models": ["helper"]}))
+
+        # Leaving the key empty reuses the stored key for the same URL, but not for a different URL.
+        status, reply, _ = self.request("POST", f"/api/people/{self.sam}/agent/models", {"url": f"{self.agent.root}/v1/", "key": ""})
+        self.assertEqual((status, reply), (200, {"models": ["helper"]}))
+        status, reply, _ = self.request("POST", f"/api/people/{self.sam}/agent/models", {"url": f"{self.agent.root}/other", "key": ""})
+        self.assertEqual(status, 422)
+        self.assertIn("key", reply["error"])
+
+        # Non-managing tokens cannot probe agent URLs.
+        plain_token = self.access.add_token(self.sam, "Phone", False)["token"]
+        self.assertEqual(self.request("POST", f"/api/people/{self.sam}/agent/models", {"url": f"{self.agent.root}/v1", "key": KEY}, token=plain_token)[0], 403)

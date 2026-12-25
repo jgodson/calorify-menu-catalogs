@@ -1156,19 +1156,111 @@ function connectAgent(person) {
     const url = h("input", { type: "url", required: true, placeholder: "https://agent.example.com/v1", autocomplete: "off", value: agent?.url || "" });
     const key = h("input", { type: "password", autocomplete: "off", placeholder: agent?.hasKey ? "Leave empty to keep it" : "" });
     const model = h("input", { autocomplete: "off", placeholder: "Found automatically when there's one", value: agent?.model || "" });
+    const picker = h("select", { hidden: true, "aria-label": "Model" });
+    const modelStatus = h("p", { class: "soft small model-status" });
+    const refresh = h("button", { class: "link", type: "button" }, "Load models");
     const problem = h("p", { class: "error", role: "alert" }), save = h("button", { class: "button main" }, agent ? "Save" : "Connect");
     const remove = agent && h("button", { class: "button warn", type: "button" }, "Disconnect");
-    remove?.addEventListener("click", () => attempt(remove, async () => { await api("DELETE", `/api/people/${person.id}/agent`); close(); draw(); }, problem));
+    const CUSTOM = "__custom__";
+    let models = [], timer = null, seq = 0;
+
+    const currentModel = () => (!picker.hidden && picker.value !== CUSTOM ? picker.value : model.value);
+    const syncModelControl = () => {
+      const selected = currentModel().trim();
+      if (!models.length) {
+        picker.hidden = true;
+        model.hidden = false;
+        return;
+      }
+      picker.replaceChildren(
+        ...models.map((id) => h("option", { value: id }, id)),
+        h("option", { value: CUSTOM }, "Custom model…"),
+      );
+      picker.hidden = false;
+      if (!selected) {
+        picker.value = models[0];
+        model.value = models[0];
+        model.hidden = true;
+      } else if (models.includes(selected)) {
+        picker.value = selected;
+        model.hidden = true;
+      } else {
+        picker.value = CUSTOM;
+        model.hidden = false;
+      }
+    };
+
+    picker.addEventListener("change", () => {
+      if (picker.value === CUSTOM) {
+        model.hidden = false;
+        model.focus();
+      } else {
+        model.value = picker.value;
+        model.hidden = true;
+      }
+    });
+
+    const loadModels = async (manual = false) => {
+      const rawUrl = url.value.trim();
+      if (!rawUrl) {
+        if (manual) modelStatus.textContent = "Enter an address first.";
+        return;
+      }
+      try {
+        const parsed = new URL(rawUrl);
+        if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return;
+      } catch {
+        if (manual) modelStatus.textContent = "Enter a valid http:// or https:// address.";
+        return;
+      }
+      const mine = ++seq;
+      refresh.disabled = true;
+      modelStatus.textContent = "Checking models…";
+      try {
+        const reply = await api("POST", `/api/people/${person.id}/agent/models`, { url: rawUrl, key: key.value });
+        if (mine !== seq) return;
+        models = reply.models || [];
+        syncModelControl();
+        modelStatus.textContent = models.length
+          ? `Found ${models.length} ${models.length === 1 ? "model" : "models"}.`
+          : "This agent didn't list models — enter one manually.";
+      } catch (error) {
+        if (mine !== seq) return;
+        models = [];
+        syncModelControl();
+        modelStatus.textContent = error.message;
+      } finally {
+        if (mine === seq) refresh.disabled = false;
+      }
+    };
+
+    const scheduleLoad = () => {
+      clearTimeout(timer);
+      timer = setTimeout(() => loadModels(false), 450);
+    };
+    url.addEventListener("input", scheduleLoad);
+    key.addEventListener("input", scheduleLoad);
+    url.addEventListener("change", () => { clearTimeout(timer); loadModels(false); });
+    key.addEventListener("change", () => { clearTimeout(timer); loadModels(false); });
+    refresh.addEventListener("click", () => { clearTimeout(timer); loadModels(true); });
+    if (agent) loadModels(false);
+
+    const finish = () => { clearTimeout(timer); seq += 1; close(); };
+    remove?.addEventListener("click", () => attempt(remove, async () => { await api("DELETE", `/api/people/${person.id}/agent`); finish(); draw(); }, problem));
+    const modelField = h("div", { class: "model-field" },
+      h("div", { class: "field-head" }, h("span", {}, "Model"), refresh),
+      picker, model, modelStatus);
     return h("form", { onsubmit: (event) => {
       event.preventDefault();
+      clearTimeout(timer);
       problem.textContent = "";
       attempt(save, async () => {
-        await api("PUT", `/api/people/${person.id}/agent`, { url: url.value, key: key.value, model: model.value });
-        close();
+        await api("PUT", `/api/people/${person.id}/agent`, { url: url.value, key: key.value, model: currentModel() });
+        finish();
         toast("Agent connected");
         draw();
       }, problem);
-    } }, field("Address", url), field("Key", key), field("Model", model),
+    } }, field("Address", url), field("Key", key), modelField,
       h("p", { class: "soft small" }, `It logs food with its own token, so give it one made for ${person.name} above. Only let it use tools you'd trust everyone with this page to use.`),
       problem, h("div", { class: "actions" }, remove || h("span"), save));
   });
