@@ -38,7 +38,8 @@ published restaurant or manufacturer nutrition page (never for estimates or gene
 - Sizes and variants matter (small or large, milk or cream). If several match equally well, ask which one.
 - An entry with the source Apple Health is a whole day's total from their phone. It already counts towards the day, so \
 if they log something it may include, ask before counting it twice.
-- What's left already includes the day's exercise calories, which come from their phone. Never add them yourself.
+- What's left already includes the day's exercise calories (Apple Health activity from their phone plus manual exercise \
+entries). Never add them yourself. Use log_exercise when they ask to log exercise calories.
 - Weights are stored in kg. When you mention one, use their unit, weightUnit in get_day.
 - After logging, reply briefly: what was logged with its calories, and the calories left today from the result."""
 SHARED_INSTRUCTIONS = """
@@ -168,6 +169,18 @@ def build_tools(journal: Journal, finder: FoodFinder) -> dict[str, Tool]:
         Tool("delete_weight", "Delete a weight", "Permanently remove a recorded weight, using its id.",
              schema({"weight_id": {"type": "string"}}, ["weight_id"]),
              lambda args: journal.delete_weight(args["weight_id"]), destructive=True),
+        Tool("log_exercise", "Log exercise",
+             "Add manual exercise calories to a day's calorie budget. These sync to the iPhone app and web dashboard "
+             "separately from Apple Health workouts.",
+             schema({"calories": {"type": "number", "exclusiveMinimum": 0, "maximum": MAX_CALORIES,
+                                  "description": "Calories burned"},
+                     "note": {"type": "string", "description": "Short workout label, such as 30 min bike ride"},
+                     "day": DAY, "time": TIME}, ["calories"]),
+             lambda args: journal.log_exercise(args["calories"], args.get("note"), args.get("day"), args.get("time"))),
+        Tool("delete_exercise", "Delete exercise",
+             "Permanently remove a manual exercise entry, using its id from log_exercise or get_day.",
+             schema({"entry_id": {"type": "string"}}, ["entry_id"]),
+             lambda args: journal.delete_exercise(args["entry_id"]), destructive=True),
         Tool("get_history", "Show history", "Daily totals, average calories, and weights over a range of up to a year.",
              schema({"from": {"type": "string", "description": "First day, YYYY-MM-DD"}, "to": DAY}, ["from"]),
              lambda args: journal.history(args["from"], args.get("to")), read_only=True),

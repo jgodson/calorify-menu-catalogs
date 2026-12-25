@@ -807,6 +807,19 @@ class ServerTests(ServerTestCase):
         self.assertEqual(self.request("POST", "/api/sync", {"deleted": {"exercise_entries": ["exercise:phone-1"]}})[0], 200)
         self.assertEqual(self.request("GET", "/api/day?day=2026-12-25")[1]["exercise"], 220)
 
+        # Agent can log and delete manual exercise over MCP, and it syncs to the phone.
+        mcp_log = self.rpc("tools/call", {"name": "log_exercise", "arguments": {
+            "calories": 180, "note": "Rowing", "day": "2026-12-25"}})[1]["result"]
+        self.assertFalse(mcp_log["isError"])
+        logged = json.loads(mcp_log["content"][0]["text"])
+        self.assertEqual(logged["day"]["exercise"], 400)
+        mcp_id = logged["entry"]["id"]
+        self.assertIn(f"server:{mcp_id}", [e["id"] for e in self.request("GET", "/api/sync")[1]["exercise_entries"]])
+
+        mcp_del = self.rpc("tools/call", {"name": "delete_exercise", "arguments": {"entry_id": mcp_id}})[1]["result"]
+        self.assertFalse(mcp_del["isError"])
+        self.assertEqual(json.loads(mcp_del["content"][0]["text"])["day"]["exercise"], 220)
+
     def test_unexpected_failures_do_not_leak_details(self):
         server = MCPServer(self.journal, self.finder, "Sam")
         with mock.patch.object(self.journal, "full_day", side_effect=RuntimeError("private path")):
