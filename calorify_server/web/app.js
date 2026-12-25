@@ -1093,7 +1093,7 @@ async function mealsPage(wanted) {
         target ? [figure(left < 0 ? "Over" : "Left", Math.abs(left)), figure(day.exercise >= .5 ? "Budget with exercise" : "Budget", budget)]
           : h("button", { class: "link", onclick: () => customize(day) }, "Set a daily target")),
       h("div", { class: "meal-grid" }, Object.keys(MEALS).map((meal) => mealCard(found[meal] || { meal, calories: 0, entries: [] }, day))),
-      h("div", { class: "duo" }, h("button", { class: "button main", onclick: () => addFood(day.day) }, "Add food"), h("button", { class: "button", onclick: () => showReceipt(day) }, "Receipt"))),
+      h("button", { class: "button", onclick: () => showReceipt(day) }, "Receipt")),
   ];
 }
 
