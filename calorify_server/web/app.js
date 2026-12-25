@@ -1154,7 +1154,7 @@ function connectAgent(person) {
   const { agent } = person;
   openDialog(`${person.name}'s agent`, `Answers "What did you eat?" here and in the app. Any agent with an OpenAI-style chat API works.`, (close) => {
     const url = h("input", { type: "url", required: true, placeholder: "https://agent.example.com/v1", autocomplete: "off", value: agent?.url || "" });
-    const key = h("input", { type: "password", autocomplete: "off", placeholder: agent?.hasKey ? "Leave empty to keep it" : "" });
+    const key = h("input", { type: "password", autocomplete: "off", placeholder: agent?.hasKey ? "Leave empty to keep it" : "API key for your agent (optional)" });
     const model = h("input", { autocomplete: "off", placeholder: "Found automatically when there's one", value: agent?.model || "" });
     const picker = h("select", { hidden: true, "aria-label": "Model" });
     const modelStatus = h("p", { class: "soft small model-status" });
@@ -1260,8 +1260,8 @@ function connectAgent(person) {
         toast("Agent connected");
         draw();
       }, problem);
-    } }, field("Address", url), field("Key", key), modelField,
-      h("p", { class: "soft small" }, `It logs food with its own token, so give it one made for ${person.name} above. Only let it use tools you'd trust everyone with this page to use.`),
+    } }, field("Agent API URL", url), field("Agent API Key", key), modelField,
+      h("p", { class: "soft small" }, `Enter your agent's OpenAI-compatible API URL and key. Separately, configure your agent's MCP connection with a Calorify device token made for ${person.name} above. Only let it use tools you'd trust everyone with this page to use.`),
       problem, h("div", { class: "actions" }, remove || h("span"), save));
   });
 }
@@ -1277,20 +1277,21 @@ async function settingsPage() {
         toast(`Weights are now in ${label.toLowerCase()}`);
         await draw();
       }) }, `${label} (${value})`))),
-    h("p", { class: "soft small" }, `For ${me.name}, here, in the iPhone app and for your agent.`));
+    h("p", { class: "soft small" }, `For ${me.name}, here, in the iPhone app and for your agent.`),
+    h("p", { class: "soft small" }, me.lastSyncedAt ? `Last app sync: ${ago(me.lastSyncedAt)}${me.lastSyncedBy ? ` (${me.lastSyncedBy})` : ""}.` : "No iPhone app has synced yet."));
   return [
     h("div", { class: "bar" }, h("h1", {}, "Settings"), h("button", { class: "button", onclick: () => attempt(null, async () => { await api("POST", "/api/logout"); showLogin(); }) }, "Sign out")),
     h("div", { class: "stack" }, units,
-      h("a", { class: "card row-card", href: "#/menus" }, h("span", {}, h("b", {}, "Restaurant menus"), h("small", {}, "Update what restaurants serve")), "›"),
+      h("a", { class: "card row-card", href: "#/menus" }, h("span", {}, h("b", {}, "Restaurant menus"), h("small", {}, "Update what restaurants serve · syncs automatically to connected iPhone apps")), "›"),
       me.manage ? null : h("section", { class: "card" }, h("p", {}, `Signed in as ${me.name}.`), h("p", { class: "soft" }, "This sign-in can't manage people and devices.")),
       people.map((person) => h("section", { class: "card meal" },
         h("header", { "--fill": "var(--lilac)", "--on": "var(--lilac-ink)" }, person.name, h("button", { class: "link", onclick: () => askName("Change name", null, "Name", person.name, "Save", async (name) => { await api("PATCH", `/api/people/${person.id}`, { name }); }) }, "Rename")),
         h("ul", { class: "rows" }, person.tokens.length ? person.tokens.map((token) => h("li", { class: "row plain" },
           h("span", {}, token.label, " ", token.id === me.tokenId ? h("span", { class: "tag" }, "you're using this") : null, token.manage ? h("span", { class: "tag" }, "can manage") : null, h("small", {}, token.lastUsedAt ? `Used ${ago(token.lastUsedAt)}` : "Not used yet")),
           h("button", { class: "link", onclick: () => {
-            if (!confirm(`Turn off ${token.label}? It loses access right away.${token.id === me.tokenId ? " You'll be signed out here." : ""}`)) return;
+            if (!confirm(`Revoke ${token.label}? It will be deleted and lose access right away.${token.id === me.tokenId ? " You'll be signed out here." : ""}`)) return;
             attempt(null, async () => { await api("DELETE", `/api/tokens/${token.id}`); draw(); });
-          } }, "Turn off"))) : h("li", {}, h("p", { class: "soft empty-day" }, "No devices yet."))),
+          } }, "Revoke"))) : h("li", {}, h("p", { class: "soft empty-day" }, "No devices yet."))),
         person.agent ? h("p", { class: "agent" }, `Chat agent: ${person.agent.model} at ${new URL(person.agent.url).host}`) : null,
         h("div", { class: "foot" }, h("button", { class: "button", onclick: () => addDevice(person) }, "Add a device"),
           h("button", { class: "button", onclick: () => connectAgent(person) }, person.agent ? "Change agent" : "Connect an agent")))),
