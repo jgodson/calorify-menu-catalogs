@@ -751,6 +751,28 @@ class ServerTests(ServerTestCase):
         self.assertTrue(result["isError"])
         self.assertNotIn("private", result["content"][0]["text"])
 
+    def test_serve_exits_promptly_on_sigterm(self):
+        import os
+        import signal
+        import subprocess
+        import sys
+
+        with tempfile.TemporaryDirectory() as folder:
+            env = {**os.environ, "DATA_DIR": folder, "PORT": "0"}
+            code = "from calorify_server import server; server.Scheduler.run = lambda self: self.stop.wait(); server.serve()"
+            proc = subprocess.Popen([sys.executable, "-c", code], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            try:
+                line = proc.stdout.readline()
+                self.assertIn("[serve] listening", line)
+                proc.send_signal(signal.SIGTERM)
+                self.assertEqual(proc.wait(timeout=5), 0)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+                proc.stdout.close()
+                proc.stderr.close()
+
 
 if __name__ == "__main__":
     unittest.main()

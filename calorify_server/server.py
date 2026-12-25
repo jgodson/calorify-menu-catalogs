@@ -16,6 +16,7 @@ import functools
 import hmac
 import json
 import os
+import signal
 import threading
 import time
 from http import HTTPStatus
@@ -76,11 +77,12 @@ def parse_time(value: str | None) -> float | None:
 class Scheduler(threading.Thread):
     """Re-downloads fetch sources when they're older than the refresh interval, and clears old chat photos."""
 
-    def __init__(self, store: Store, config: Config, chat: Chat):
+    def __init__(self, store: Store, config: Config, chat: Chat, stop: threading.Event | None = None):
         super().__init__(daemon=True, name="scheduler")
         self.store = store
         self.chat = chat
         self.config = config
+        self.stop = stop or threading.Event()
 
     def due(self, status: dict) -> bool:
         now = time.time()
@@ -91,14 +93,16 @@ class Scheduler(threading.Thread):
         return last_success is None or now - last_success >= self.config.refresh_interval
 
     def run(self) -> None:
-        while True:
+        while not self.stop.is_set():
             for source in SOURCES.values():
+                if self.stop.is_set():
+                    return
                 if source.kind != "fetch":
                     continue
                 if not self.store.read_catalog(source.catalog_id) or self.due(self.store.status().get(source.key, {})):
                     self.store.start_refresh(source)
             self.chat.tidy()
-            time.sleep(60)
+            self.stop.wait(60)
 
 
 def make_handler(store: Store, config: Config, journal: Journal | None = None, access: Access | None = None,
@@ -427,9 +431,23 @@ def serve() -> None:
     store.rebuild_uploaded()
     journal = Journal(config.data_dir / DATABASE, config.timezone)
     access, chat = Access(journal), Chat(journal)
-    Scheduler(store, config, chat).start()
+    stop_event = threading.Event()
+    Scheduler(store, config, chat, stop_event).start()
     server = ThreadingHTTPServer(("0.0.0.0", config.port), make_handler(store, config, journal, access, chat))
+
+    def stop(signum: int, _frame: object) -> None:
+        if not stop_event.is_set():
+            stop_event.set()
+            print(f"[serve] stopping on signal {signum}", flush=True)
+            threading.Thread(target=server.shutdown, daemon=True, name="shutdown").start()
+
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, stop)
     print(f"[serve] listening on :{config.port}, data in {config.data_dir}, days in {config.timezone}", flush=True)
     if access.needs_setup():
         print(f"[setup] Open the web page and enter this code to begin: {access.setup_code}", flush=True)
-    server.serve_forever()
+    try:
+        server.serve_forever()
+    finally:
+        server.server_close()
+        journal.close()
