@@ -673,13 +673,35 @@ class ServerTests(ServerTestCase):
 
     def test_the_weight_unit_is_one_setting_for_the_web_phone_and_agent(self):
         self.assertEqual(self.request("GET", "/api/day")[1]["weightUnit"], "kg")
+        self.assertIsNone(self.request("GET", "/api/day")[1]["targetWeightKg"])
         self.assertIsNone(self.request("GET", "/api/sync")[1]["weight_unit"])
-        self.assertEqual(self.request("PUT", "/api/settings", {"weight_unit": "lb"})[1], {"weight_unit": "lb"})
+        self.assertIsNone(self.request("GET", "/api/sync")[1]["target_weight_kg"])
+        self.assertEqual(
+            self.request("PUT", "/api/settings", {"weight_unit": "lb"})[1],
+            {"weight_unit": "lb", "target_weight_kg": None},
+        )
         self.assertEqual(self.request("GET", "/api/day")[1]["weightUnit"], "lb")
         self.assertEqual(self.request("GET", "/api/sync")[1]["weight_unit"], "lb")
-        for body in ({"weight_unit": "stone"}, {"weight_unit": "kg", "theme": "dark"}):
+        self.assertEqual(
+            self.request("PUT", "/api/settings", {"target_weight_kg": 79.38})[1],
+            {"weight_unit": "lb", "target_weight_kg": 79.38},
+        )
+        self.assertEqual(self.request("GET", "/api/day")[1]["targetWeightKg"], 79.38)
+        self.assertEqual(self.request("GET", "/api/history?from=2026-12-20&to=2026-12-22")[1]["targetWeightKg"], 79.38)
+        self.assertEqual(self.request("GET", "/api/sync")[1]["target_weight_kg"], 79.38)
+        # Updating weight_unit preserves target_weight_kg, and explicit null clears it.
+        self.assertEqual(
+            self.request("PUT", "/api/settings", {"weight_unit": "kg"})[1],
+            {"weight_unit": "kg", "target_weight_kg": 79.38},
+        )
+        self.assertEqual(
+            self.request("PUT", "/api/settings", {"target_weight_kg": None})[1],
+            {"weight_unit": "kg", "target_weight_kg": None},
+        )
+        for body in ({}, {"weight_unit": "stone"}, {"weight_unit": "kg", "theme": "dark"}, {"target_weight_kg": 5}):
             self.assertEqual(self.request("PUT", "/api/settings", body)[0], 422)
         self.assertEqual(self.journal.for_person("someone-else").weight_unit(), "kg")
+        self.assertIsNone(self.journal.for_person("someone-else").target_weight_kg())
 
     # MARK: MCP
 

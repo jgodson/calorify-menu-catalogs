@@ -626,6 +626,8 @@ function weightTrendText(weight) {
 
 function weightChart(history, title, day = null) {
   const points = history.weights.map((point) => ({ ...point, value: inUnit(point.kg) }));
+  const targetKg = day?.targetWeightKg ?? history.targetWeightKg ?? null;
+  const targetValue = targetKg === null ? null : inUnit(targetKg);
   const latest = day?.weight ?? (points.length ? points.at(-1) : null);
   const sub = day?.weight ? weightTrendText(day.weight)
     : latest ? dayName(latest.day, { month: "short", day: "numeric" }) : "";
@@ -636,11 +638,20 @@ function weightChart(history, title, day = null) {
     : latest
       ? h("span", { class: "weight-badge plain" }, h("b", { class: "number" }, weightText(latest.kg)), sub ? h("small", {}, sub) : null)
       : null;
-  const card = h("section", { class: "card" }, h("div", { class: "chart-head" }, h("h2", {}, title), badge));
+  const heading = h("div", { class: "chart-title" },
+    h("h2", {}, title),
+    targetKg !== null ? h("p", { class: "soft small" }, `Target ${weightText(targetKg)}`) : null);
+  const card = h("section", { class: "card" }, h("div", { class: "chart-head" }, heading, badge));
   if (points.length < 2) {
     return card.append(h("p", { class: "soft" }, points.length ? `One weigh-in so far: ${weightText(points[0].kg)}.` : "No weigh-ins in these days yet.")), card;
   }
-  const values = points.map((point) => point.value), marks = ticks(Math.min(...values) - .3, Math.max(...values) + .3, 3);
+  const values = points.map((point) => point.value);
+  const minVal = Math.min(...values), maxVal = Math.max(...values);
+  const minSpan = weightUnit() === "lb" ? 10 : 5, readingSpan = Math.max(maxVal - minVal, minSpan);
+  const showTargetLine = targetValue !== null && targetValue >= minVal - readingSpan * 2 && targetValue <= maxVal + readingSpan * 2;
+  const low = showTargetLine ? Math.min(minVal, targetValue) : minVal;
+  const high = showTargetLine ? Math.max(maxVal, targetValue) : maxVal;
+  const marks = ticks(low - .3, high + .3, 3);
   const count = daysBetween(history.from, history.to) + 1, right = WIDTH - 10;
   const x = (index) => LEFT + 6 + (right - LEFT - 6) * index / Math.max(1, count - 1), y = (value) => BOTTOM - (value - marks[0]) / (marks.at(-1) - marks[0]) * (BOTTOM - TOP);
   const places = points.map((point) => ({ ...point, x: x(daysBetween(history.from, point.day)), y: y(point.value) }));
@@ -648,6 +659,7 @@ function weightChart(history, title, day = null) {
   const near = (index, step) => (places[index + step] ? (places[index].x + places[index + step].x) / 2 : places[index].x + step * 12);
   card.append(s("svg", { class: "chart", viewBox: `0 0 ${WIDTH} ${HEIGHT}`, role: "group", "aria-label": title },
     marks.map((mark) => [s("line", { class: "gridline", x1: LEFT, x2: WIDTH, y1: y(mark), y2: y(mark) }), s("text", { x: LEFT - 8, y: y(mark) + 4, "text-anchor": "end" }, plain(mark))]),
+    showTargetLine ? s("line", { class: "target", x1: LEFT, x2: WIDTH, y1: y(targetValue), y2: y(targetValue) }) : null,
     s("path", { class: "weight-area", d: `${line}L${last.x} ${BOTTOM}L${places[0].x} ${BOTTOM}Z` }), s("path", { class: "weight-line", d: line }),
     places.map((place, index) => {
       const label = dayName(place.day, { weekday: "short", month: "short", day: "numeric" });
@@ -976,11 +988,14 @@ function showReceipt(day) {
   });
 }
 
+const plusIcon = (size = 14) => s("svg", { viewBox: "0 0 16 16", width: size, height: size, "aria-hidden": "true" },
+  s("path", { d: "M8 2.5v11M2.5 8h11", fill: "none", stroke: "currentColor", "stroke-width": 2.4, "stroke-linecap": "round" }));
+
 const mealCard = ({ meal, calories, entries }, day) => {
   const [label, colour] = MEALS[meal];
   return h("section", { class: "card meal" }, h("header", { "--fill": `var(--${colour})`, "--on": `var(--${colour}-ink)` }, h("span", {}, label),
     h("span", { class: "meal-total" }, h("span", { class: "number" }, whole(calories)),
-      h("button", { class: "add", "aria-label": `Add food to ${label.toLowerCase()}`, onclick: () => addFood(day.day, meal) }, "+"))),
+      h("button", { class: "add", "aria-label": `Add food to ${label.toLowerCase()}`, onclick: () => addFood(day.day, meal) }, plusIcon(14)))),
     entries.length ? h("ul", { class: "rows" }, entries.map((entry) => h("li", {}, h("button", { class: "row", onclick: () => editEntry(entry) },
       h("span", {}, entry.name, entry.estimate ? h("span", { class: "tag" }, "estimate") : null, h("small", {}, [entry.brand, portion(entry)].filter((part) => part && part !== "1 serving").join(" · "))),
       h("span", { class: "number" }, whole(entry.calories)))))) : h("p", { class: "soft nothing-yet" }, "Nothing yet"));
@@ -1053,7 +1068,7 @@ async function todayPage(wanted) {
     dayBar(day, "today"),
     h("div", { class: "columns" },
       h("div", { class: "stack" }, dashboard(day),
-        h("button", { class: "button main", onclick: () => addFood(day.day) }, "Add food"),
+        h("button", { class: "button main narrow-only", onclick: () => addFood(day.day) }, "Add food"),
         h("div", { class: "narrow-only" }, weightCard(day))),
       h("div", { class: "stack" },
         h("div", { class: "stack wide-only" }, caloriesChart(week, "Calories, last 7 days", day.today), weightChart(month, "Weight, last 30 days", day)),
@@ -1352,9 +1367,32 @@ function connectAgent(person) {
 }
 
 async function settingsPage() {
-  const [me] = await Promise.all([api("GET", "/api/me"), getDay()]);
+  const [me, day] = await Promise.all([api("GET", "/api/me"), getDay()]);
   const { people } = me.manage ? await api("GET", "/api/people") : { people: [] };
-  const units = h("section", { class: "card" }, h("h2", {}, "Show weight in"),
+  const targetInput = numberInput({
+    step: "0.1", min: 20, max: 1100, placeholder: "Optional",
+    value: day.targetWeightKg === null || day.targetWeightKg === undefined ? "" : inUnit(day.targetWeightKg).toFixed(1),
+  });
+  const targetProblem = h("p", { class: "error", role: "alert" });
+  const targetSave = h("button", { class: "button main" }, "Save");
+  const targetForm = h("form", {
+    class: "inline-form",
+    onsubmit: (event) => {
+      event.preventDefault();
+      const raw = targetInput.value.trim();
+      const kg = raw ? targetInput.valueAsNumber * (unit === "lb" ? 0.45359237 : 1) : null;
+      attempt(targetSave, async () => {
+        await api("PUT", "/api/settings", { target_weight_kg: kg });
+        toast(kg === null ? "Target weight cleared" : `Target weight set to ${weightText(kg)}`);
+        await draw();
+      }, targetProblem);
+    },
+  },
+    h("div", { class: "inline-row" },
+      field(`Target body weight (${unit})`, targetInput),
+      targetSave),
+    targetProblem);
+  const units = h("section", { class: "card" }, h("h2", {}, "Weight"),
     h("div", { class: "chips", role: "group", "aria-label": "Show weight in" }, [["kg", "Kilograms"], ["lb", "Pounds"]].map(([value, label]) =>
       h("button", { class: "button", "aria-pressed": String(unit === value), onclick: (event) => attempt(event.currentTarget, async () => {
         if (unit === value) return;
@@ -1362,6 +1400,7 @@ async function settingsPage() {
         toast(`Weights are now in ${label.toLowerCase()}`);
         await draw();
       }) }, `${label} (${value})`))),
+    targetForm,
     h("p", { class: "soft small" }, `For ${me.name}, here, in the iPhone app and for your agent.`),
     h("p", { class: "soft small" }, me.lastSyncedAt ? `Last app sync: ${ago(me.lastSyncedAt)}${me.lastSyncedBy ? ` (${me.lastSyncedBy})` : ""}.` : "No iPhone app has synced yet."));
   const appearance = h("section", { class: "card" }, h("h2", {}, "Appearance"),
@@ -1424,7 +1463,12 @@ function renderTopStatus(me) {
       title: "No chat agent connected — connect one in Settings",
     }, h("span", { class: "status-dot", "aria-hidden": "true" }), h("span", {}, "Chat off"));
 
-  bar.replaceChildren(syncPill, chatPill);
+  const addBtn = h("button", {
+    class: "top-add", type: "button", title: "Add food", "aria-label": "Add food",
+    onclick: () => addFood(shownDay || undefined),
+  }, plusIcon(16));
+
+  bar.replaceChildren(syncPill, chatPill, addBtn);
 }
 
 async function showLogin() {

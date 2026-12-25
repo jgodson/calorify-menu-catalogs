@@ -156,6 +156,9 @@ CREATE TRIGGER exercise_entries_delete_change AFTER DELETE ON exercise_entries B
     DELETE FROM changes WHERE person = OLD.person AND kind = 'exercise_entries' AND record = COALESCE(OLD.external_id, 'server:' || OLD.id);
     INSERT INTO changes (person, kind, record) VALUES (OLD.person, 'exercise_entries', COALESCE(OLD.external_id, 'server:' || OLD.id));
 END;
+""", """
+-- Store each person's optional target body weight (always kept in kg alongside weights).
+ALTER TABLE settings ADD COLUMN target_weight_kg REAL;
 """]
 
 
@@ -611,16 +614,38 @@ class Journal:
     def weight_unit(self) -> str:
         return self.saved_weight_unit() or "kg"
 
+    def target_weight_kg(self) -> float | None:
+        """Optional target body weight in kg, or None if unset."""
+        rows = self.rows("SELECT target_weight_kg FROM settings WHERE person = ?", self.person)
+        if not rows or rows[0]["target_weight_kg"] is None:
+            return None
+        return round(float(rows[0]["target_weight_kg"]), 2)
+
     def set_settings(self, changes: object) -> dict:
-        if not isinstance(changes, dict) or set(changes) - {"weight_unit"}:
-            raise LogError("Settings can only change weight_unit.")
-        if changes.get("weight_unit") not in ("kg", "lb"):
+        if not isinstance(changes, dict) or not changes or set(changes) - {"weight_unit", "target_weight_kg"}:
+            raise LogError("Settings can only change weight_unit or target_weight_kg.")
+        has_unit = "weight_unit" in changes
+        has_target = "target_weight_kg" in changes
+        if has_unit and changes["weight_unit"] not in ("kg", "lb"):
             raise LogError("weight_unit must be kg or lb.")
+        target_kg = None
+        if has_target and changes["target_weight_kg"] not in (None, ""):
+            kg = positive(changes["target_weight_kg"], "target_weight_kg", 500)
+            if not 20 <= kg <= 500:
+                raise LogError(f"{kg:.1f} kg doesn't look right. Check the target weight.")
+            target_kg = round(kg, 2)
+        now = utc_now()
         with self.write() as db:
-            db.execute("INSERT INTO settings (person, weight_unit, updated_at) VALUES (?, ?, ?) "
-                       "ON CONFLICT (person) DO UPDATE SET weight_unit = excluded.weight_unit, updated_at = excluded.updated_at",
-                       (self.person, changes["weight_unit"], utc_now()))
-        return {"weight_unit": changes["weight_unit"]}
+            current = db.execute("SELECT weight_unit, target_weight_kg FROM settings WHERE person = ?", (self.person,)).fetchone()
+            next_unit = changes["weight_unit"] if has_unit else (current["weight_unit"] if current else None)
+            next_target = target_kg if has_target else (current["target_weight_kg"] if current else None)
+            db.execute(
+                "INSERT INTO settings (person, weight_unit, target_weight_kg, updated_at) VALUES (?, ?, ?, ?) "
+                "ON CONFLICT (person) DO UPDATE SET weight_unit = excluded.weight_unit, "
+                "target_weight_kg = excluded.target_weight_kg, updated_at = excluded.updated_at",
+                (self.person, next_unit, next_target, now),
+            )
+        return {"weight_unit": self.weight_unit(), "target_weight_kg": self.target_weight_kg()}
 
     def record_sync(self, device: str | None = None) -> None:
         now = utc_now()
@@ -843,7 +868,8 @@ class Journal:
                             "deleted": {"entries": [], "weights": [], "foods": [], "exercise_entries": []},
                             "from": since, "cursor": page[-1]["seq"] if page else since, "more": len(found) > limit,
                             "targets": self.targets(self.day()), "dashboard": self.saved_dashboard(),
-                            "weight_unit": self.saved_weight_unit(), "zone": self.zone.key,
+                            "weight_unit": self.saved_weight_unit(), "target_weight_kg": self.target_weight_kg(),
+                            "zone": self.zone.key,
                             "chat": bool(self.rows("SELECT 1 FROM agents WHERE person = ?", self.person))}
             for change in page:
                 kind, record = change["kind"], change["record"]
@@ -1029,6 +1055,7 @@ class Journal:
         entries = self.entries(day)
         return {
             **self.summary(day), "today": self.day(), "weight": self.weight_on(day), "weightUnit": self.weight_unit(),
+            "targetWeightKg": self.target_weight_kg(),
             "healthExercise": self.health_exercise(day, day).get(day, 0),
             "exerciseEntries": self.exercise_entries(day),
             "meals": [{"meal": meal, "calories": round(sum(entry["calories"] for entry in found), 1), "entries": found}
@@ -1050,5 +1077,6 @@ class Journal:
         # Today is still being eaten, so it would drag the average down.
         complete = [day["calories"] for day in logged if day["day"] != self.day()]
         return {"from": first, "to": last, "days": logged, "targets": self.targets(last), "weights": self.weights(first, last),
+                "targetWeightKg": self.target_weight_kg(),
                 "averageCalories": round(sum(complete) / len(complete)) if complete else None,
                 "averagedDays": len(complete)}
