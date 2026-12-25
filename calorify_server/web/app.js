@@ -833,11 +833,20 @@ function heroCard(day, id) {
   const { label } = info(id), value = recorded(day, id);
   if (id === "calories") {
     // Exercise raises the day's budget, as it does in the app.
-    const { exercise } = day, target = day.targets.calories, budget = target + exercise, eaten = day.eaten.calories, left = Math.round(budget - eaten);
+    const { exercise } = day, target = day.targets.calories, budget = target + exercise, eaten = day.eaten.calories;
+    const gap = target ? Math.round(budget - eaten) : null;
     return h("section", { class: "card hero", ...paint(id) },
-      h("div", {}, h("strong", {}, whole(target ? Math.abs(left) : eaten)),
-        h("p", { class: "what" }, target ? (left < 0 ? "calories over" : "calories left") : "calories eaten"),
-        target ? h("p", {}, `${whole(eaten)} eaten of ${whole(target)}${exercise >= .5 ? ` + ${whole(exercise)} exercise` : ""}`) : h("button", { class: "link", onclick: () => customize(day) }, "Set a daily target")),
+      h("div", { class: "hero-text" },
+        h("p", { class: "what" }, label),
+        h("strong", {}, day.entryCount ? whole(eaten) : "—"),
+        target
+          ? h("p", {}, `of ${whole(budget)} kcal${exercise >= .5 ? ` (${whole(target)} + ${whole(exercise)} exercise)` : ""}`)
+          : h("button", { class: "link", onclick: () => customize(day) }, "Set a daily target"),
+        target ? [
+          bar(eaten, budget, "var(--on)"),
+          h("p", { class: "small" }, !day.entryCount ? "No value recorded for this day"
+            : gap > 0 ? `${whole(gap)} kcal to target` : gap < 0 ? `${whole(-gap)} kcal over target` : "Target reached"),
+        ] : null),
       cookie(target ? eaten / budget : 0));
   }
   const target = day.targets[id], gap = target && value !== null ? target - value : null;
