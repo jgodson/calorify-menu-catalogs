@@ -40,6 +40,7 @@ WEB_FILES = {
     "/": ("index.html", "text/html; charset=utf-8"),
     "/app.css": ("app.css", "text/css; charset=utf-8"),
     "/app.js": ("app.js", "text/javascript; charset=utf-8"),
+    "/favicon.svg": ("favicon.svg", "image/svg+xml"),
     "/apple-touch-icon.png": ("apple-touch-icon.png", "image/png"),
 }
 DATABASE = "calorify.db"
@@ -278,7 +279,16 @@ def make_handler(store: Store, config: Config, journal: Journal | None = None, a
             journal, finder = log_of(caller.person)
             match (self.command, *parts):
                 case ("GET" | "HEAD", "me"):
-                    return {"name": caller.name, "manage": caller.manage, "tokenId": caller.token_id}
+                    agent = chat.agent(caller.person)
+                    sync_info = journal.last_sync()
+                    return {
+                        "name": caller.name,
+                        "manage": caller.manage,
+                        "tokenId": caller.token_id,
+                        "chat": {"connected": agent is not None, "model": agent["model"] if agent else None},
+                        "lastSyncedAt": sync_info["at"] if sync_info else None,
+                        "lastSyncedBy": sync_info["by"] if sync_info else None,
+                    }
                 case ("GET" | "HEAD", "day"):
                     return {**journal.full_day(query.get("day")), "dashboard": journal.dashboard()}
                 case ("GET" | "HEAD", "history"):
@@ -312,9 +322,13 @@ def make_handler(store: Store, config: Config, journal: Journal | None = None, a
                 case ("DELETE", "weights", weight_id):
                     return journal.delete_weight(weight_id)
                 case ("GET" | "HEAD", "sync"):
-                    return journal.changes(query.get("since", 0), full="full" in query)
+                    reply = journal.changes(query.get("since", 0), full="full" in query)
+                    journal.record_sync(caller.label)
+                    return reply
                 case ("POST", "sync"):
-                    return journal.sync(self.read_json())
+                    reply = journal.sync(self.read_json())
+                    journal.record_sync(caller.label)
+                    return reply
                 case ("GET" | "HEAD", "chat"):
                     return chat.recent(journal)
                 case ("GET" | "HEAD", "chat", turn_id):

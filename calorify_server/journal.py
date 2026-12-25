@@ -129,6 +129,10 @@ CREATE TRIGGER foods_delete_change AFTER DELETE ON foods BEGIN
     DELETE FROM changes WHERE person = '' AND kind = 'foods' AND record = COALESCE(OLD.external_id, 'server:' || OLD.id);
     INSERT INTO changes (person, kind, record) VALUES ('', 'foods', COALESCE(OLD.external_id, 'server:' || OLD.id));
 END;
+""", """
+-- Track the last time an app synced for each person.
+ALTER TABLE settings ADD COLUMN last_synced_at TEXT;
+ALTER TABLE settings ADD COLUMN last_synced_by TEXT;
 """]
 
 
@@ -591,6 +595,18 @@ class Journal:
                        "ON CONFLICT (person) DO UPDATE SET weight_unit = excluded.weight_unit, updated_at = excluded.updated_at",
                        (self.person, changes["weight_unit"], utc_now()))
         return {"weight_unit": changes["weight_unit"]}
+
+    def record_sync(self, device: str | None = None) -> None:
+        now = utc_now()
+        with self.write() as db:
+            db.execute(
+                "INSERT INTO settings (person, weight_unit, updated_at, last_synced_at, last_synced_by) VALUES (?, NULL, ?, ?, ?) "
+                "ON CONFLICT (person) DO UPDATE SET last_synced_at = excluded.last_synced_at, last_synced_by = excluded.last_synced_by",
+                (self.person, now, now, text(device, "device", 60)))
+
+    def last_sync(self) -> dict | None:
+        rows = self.rows("SELECT last_synced_at, last_synced_by FROM settings WHERE person = ? AND last_synced_at IS NOT NULL", self.person)
+        return {"at": rows[0]["last_synced_at"], "by": rows[0]["last_synced_by"]} if rows else None
 
     def log_weight(self, weight: object, unit: object = "kg", day: object = None, time: object = None,
                    source: object = None) -> dict:

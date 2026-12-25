@@ -23,6 +23,7 @@ class Caller(NamedTuple):
     name: str
     manage: bool
     token_id: str
+    label: str = ""
 
 
 def digest(secret: str) -> str:
@@ -51,7 +52,7 @@ class Access:
         if not row["last_used_at"] or now - dt.datetime.fromisoformat(row["last_used_at"]) > dt.timedelta(hours=1):
             with self.journal.write() as db:
                 db.execute("UPDATE tokens SET last_used_at = ? WHERE id = ?", (utc_now(), row["id"]))
-        return Caller(row["person"], row["name"], bool(row["manage"]), row["id"])
+        return Caller(row["person"], row["name"], bool(row["manage"]), row["id"], row["label"])
 
     def by_token(self, token: str) -> Caller | None:
         return self._find("token_hash", token)

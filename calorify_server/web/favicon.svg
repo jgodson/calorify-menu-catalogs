@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
+  <defs>
+    <mask id="bite">
+      <rect width="100" height="100" fill="#fff"/>
+      <circle cx="67" cy="40" r="12.5" fill="#000"/>
+    </mask>
+  </defs>
+  <g transform="rotate(5.5 50 50)">
+    <rect x="15" y="16" width="72" height="72" rx="18" fill="#2c2c2a"/>
+    <rect x="11" y="13" width="72" height="72" rx="18" fill="#9fe1cb" stroke="#2c2c2a" stroke-width="3.6"/>
+  </g>
+  <g mask="url(#bite)">
+    <circle cx="49.5" cy="53.5" r="25.5" fill="#2c2c2a"/>
+    <circle cx="47.5" cy="51.5" r="25.5" fill="#f0997b" stroke="#2c2c2a" stroke-width="3.6"/>
+    <circle cx="38" cy="43" r="3.4" fill="#2c2c2a"/>
+    <circle cx="34.5" cy="60.5" r="3.4" fill="#2c2c2a"/>
+    <circle cx="49.5" cy="64" r="3.4" fill="#2c2c2a"/>
+    <circle cx="56" cy="52.5" r="3.4" fill="#2c2c2a"/>
+  </g>
+  <path d="M62.5 28.5 A12.5 12.5 0 0 0 72.5 51.5" fill="none" stroke="#2c2c2a" stroke-width="3.6" stroke-linecap="round"/>
+  <circle cx="74" cy="28" r="3.6" fill="#fac775" stroke="#2c2c2a" stroke-width="2.4"/>
+  <circle cx="80.5" cy="36.5" r="2.4" fill="#fac775" stroke="#2c2c2a" stroke-width="2.2"/>
+  <rect x="24" y="9" width="26" height="8.5" rx="1" fill="#f4c0d1" opacity="0.88" transform="rotate(-7 37 13)"/>
+</svg>

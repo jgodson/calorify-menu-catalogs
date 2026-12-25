@@ -773,6 +773,22 @@ class ServerTests(ServerTestCase):
                 proc.stdout.close()
                 proc.stderr.close()
 
+    def test_me_reports_app_sync_time_and_chat_connection(self):
+        status, me, _ = self.request("GET", "/api/me")
+        self.assertEqual(status, 200)
+        self.assertEqual(me["chat"], {"connected": False, "model": None})
+        self.assertIsNone(me["lastSyncedAt"])
+        self.assertIsNone(me["lastSyncedBy"])
+
+        phone = self.access.add_token(self.access.people()[0]["id"], "Jason's iPhone", False)["token"]
+        self.assertEqual(self.request("GET", "/api/sync?since=0", token=phone)[0], 200)
+        self.assertEqual(self.request("PUT", "/api/settings", {"weight_unit": "lb"})[0], 200)
+
+        status, me, _ = self.request("GET", "/api/me")
+        self.assertEqual(status, 200)
+        self.assertIsNotNone(me["lastSyncedAt"])
+        self.assertEqual(me["lastSyncedBy"], "Jason's iPhone")
+
 
 if __name__ == "__main__":
     unittest.main()

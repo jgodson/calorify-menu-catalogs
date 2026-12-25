@@ -1298,10 +1298,46 @@ async function settingsPage() {
   ];
 }
 
+function shortAgo(time) {
+  if (!time) return "never";
+  const minutes = Math.max(0, Math.round((Date.now() - new Date(time)) / 60_000));
+  return minutes < 1 ? "just now" : minutes < 60 ? `${minutes}m ago` : minutes < 1440 ? `${Math.round(minutes / 60)}h ago` : `${Math.round(minutes / 1440)}d ago`;
+}
+
+function renderTopStatus(me) {
+  const bar = $("top-status");
+  if (!bar) return;
+  if (!me) return bar.replaceChildren();
+  const syncedAt = me.lastSyncedAt ? new Date(me.lastSyncedAt) : null;
+  const syncAgeHours = syncedAt ? (Date.now() - syncedAt.getTime()) / 3_600_000 : Infinity;
+  const syncState = !syncedAt ? "off" : syncAgeHours < 24 ? "ok" : "stale";
+  const syncLabel = syncedAt ? `Synced ${shortAgo(me.lastSyncedAt)}` : "Not synced";
+  const syncTitle = syncedAt
+    ? `${me.lastSyncedBy || "App"} · ${syncedAt.toLocaleString("en-CA", { dateStyle: "medium", timeStyle: "short" })}`
+    : "No app has synced with this server yet";
+  const syncPill = h("a", { class: `status-pill ${syncState}`, href: "#/settings", title: syncTitle },
+    h("span", { class: "status-dot", "aria-hidden": "true" }), h("span", {}, syncLabel));
+
+  const chatConnected = Boolean(me.chat?.connected);
+  const chatPill = chatConnected
+    ? h("button", {
+      class: "status-pill ok", type: "button",
+      title: `Chat agent connected${me.chat.model ? ` (${me.chat.model})` : ""} — click to open chat`,
+      onclick: () => setChatOpen(!chat.open),
+    }, h("span", { class: "status-dot", "aria-hidden": "true" }), h("span", {}, "Chat"))
+    : h("a", {
+      class: "status-pill off", href: "#/settings",
+      title: "No chat agent connected — connect one in Settings",
+    }, h("span", { class: "status-dot", "aria-hidden": "true" }), h("span", {}, "Chat off"));
+
+  bar.replaceChildren(syncPill, chatPill);
+}
+
 async function showLogin() {
   const mine = ++drawing;
   document.querySelectorAll("dialog").forEach((dialog) => dialog.close());
   $("top").hidden = true;
+  renderTopStatus(null);
   removeChatWidget();
   if (document.querySelector(".login form")) return;
   if ((await api("GET", "/api/setup").catch(() => ({}))).needed) return showSetup();
@@ -1340,16 +1376,18 @@ async function draw(moved = false) {
   const mine = ++drawing, [, page = "today", detail] = location.hash.split("/");
   try {
     if (!Object.keys(nutrients).length) nutrients = await api("GET", "/api/nutrients");
-    const [content, talk] = await Promise.all([
+    const [content, talk, me] = await Promise.all([
       page === "trends" ? trendsPage() : page === "foods" ? foodsPage() : page === "settings" ? settingsPage() : page === "menus" ? menusPage()
         : page === "meals" ? mealsPage(detail) : todayPage(detail),
       api("GET", "/api/chat").catch((error) => { if (error instanceof SignedOut) throw error; return null; }),
+      api("GET", "/api/me").catch((error) => { if (error instanceof SignedOut) throw error; return null; }),
     ]);
     if (mine !== drawing) return;
     // Opened details stay open when the page refreshes itself.
     const open = moved ? [] : [...$("main").querySelectorAll("details")].map((item) => item.open);
     hideTip();
     $("top").hidden = false;
+    if (me) renderTopStatus(me);
     if (page === "today" || page === "meals") shownDay = detail || null;
     const current = page === "menus" ? "settings" : ["meals", "trends", "foods", "settings"].includes(page) ? page : "today";
     document.querySelectorAll("[data-page]").forEach((link) => {
