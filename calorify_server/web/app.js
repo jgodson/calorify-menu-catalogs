@@ -54,6 +54,14 @@ const store = {
   get(key) { try { return localStorage.getItem(key); } catch { return null; } },
   set(key, value) { try { localStorage.setItem(key, value); } catch { /* private browsing */ } },
 };
+let theme = ["light", "dark"].includes(store.get("theme")) ? store.get("theme") : "system";
+function applyTheme(next) {
+  theme = ["light", "dark"].includes(next) ? next : "system";
+  store.set("theme", theme);
+  if (theme === "system") delete document.documentElement.dataset.theme;
+  else document.documentElement.dataset.theme = theme;
+}
+applyTheme(theme);
 // One setting for each person, shared with the app. Weights are always stored in kg.
 let unit = "kg";
 const weightUnit = () => unit;
@@ -1279,9 +1287,17 @@ async function settingsPage() {
       }) }, `${label} (${value})`))),
     h("p", { class: "soft small" }, `For ${me.name}, here, in the iPhone app and for your agent.`),
     h("p", { class: "soft small" }, me.lastSyncedAt ? `Last app sync: ${ago(me.lastSyncedAt)}${me.lastSyncedBy ? ` (${me.lastSyncedBy})` : ""}.` : "No iPhone app has synced yet."));
+  const appearance = h("section", { class: "card" }, h("h2", {}, "Appearance"),
+    h("div", { class: "chips", role: "group", "aria-label": "Appearance" }, [["system", "System"], ["light", "Light"], ["dark", "Dark"]].map(([value, label]) =>
+      h("button", { class: "button", "aria-pressed": String(theme === value), onclick: () => {
+        if (theme === value) return;
+        applyTheme(value);
+        draw();
+      } }, label))),
+    h("p", { class: "soft small" }, "Saved for this browser."));
   return [
     h("div", { class: "bar" }, h("h1", {}, "Settings"), h("button", { class: "button", onclick: () => attempt(null, async () => { await api("POST", "/api/logout"); showLogin(); }) }, "Sign out")),
-    h("div", { class: "stack" }, units,
+    h("div", { class: "stack" }, units, appearance,
       h("a", { class: "card row-card", href: "#/menus" }, h("span", {}, h("b", {}, "Restaurant menus"), h("small", {}, "Update what restaurants serve · syncs automatically to connected iPhone apps")), "›"),
       me.manage ? null : h("section", { class: "card" }, h("p", {}, `Signed in as ${me.name}.`), h("p", { class: "soft" }, "This sign-in can't manage people and devices.")),
       people.map((person) => h("section", { class: "card meal" },
