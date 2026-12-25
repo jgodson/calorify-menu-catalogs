@@ -744,6 +744,40 @@ class ServerTests(ServerTestCase):
         self.assertEqual(found["foods"], [])
         self.assertIn("note", found)
 
+    def test_saved_food_verified_flag_and_sync(self):
+        # Defaults to unverified; MCP save_food can mark verified from a label or official menu.
+        _, plain, _ = self.request("POST", "/api/foods", {"name": "Oatmeal", "calories": 150})
+        self.assertFalse(plain["verified"])
+
+        reply = self.rpc("tools/call", {"name": "save_food", "arguments": {
+            "name": "Chicken Fillets", "calories": 240, "source": "Label photo", "verified": True}})[1]["result"]
+        self.assertFalse(reply["isError"])
+        saved = json.loads(reply["content"][0]["text"])
+        self.assertTrue(saved["verified"])
+
+        # An estimate can never be verified.
+        reply = self.rpc("tools/call", {"name": "save_food", "arguments": {
+            "name": "Mystery Soup", "calories": 300, "estimate": True, "verified": True}})[1]["result"]
+        estimated = json.loads(reply["content"][0]["text"])
+        self.assertTrue(estimated["estimate"])
+        self.assertFalse(estimated["verified"])
+
+        # Phone sync receives verified and can push verified foods up.
+        status, changes, _ = self.request("GET", "/api/sync")
+        self.assertEqual(status, 200)
+        by_name = {food["name"]: food for food in changes["foods"]}
+        self.assertFalse(by_name["Oatmeal"]["verified"])
+        self.assertTrue(by_name["Chicken Fillets"]["verified"])
+        self.assertFalse(by_name["Mystery Soup"]["verified"])
+
+        sync_body = {"foods": [{
+            "id": "food:phone-1", "name": "Scanned Bar", "serving_description": "1 bar (40 g)",
+            "calories": 180, "nutrients": {}, "verified": True, "estimate": False,
+        }]}
+        self.assertEqual(self.request("POST", "/api/sync", sync_body)[:2], (200, {"saved": 1, "deleted": 0, "skipped": []}))
+        saved_by_name = {food["name"]: food for food in self.request("GET", "/api/foods/saved")[1]["foods"]}
+        self.assertTrue(saved_by_name["Scanned Bar"]["verified"])
+
     def test_unexpected_failures_do_not_leak_details(self):
         server = MCPServer(self.journal, self.finder, "Sam")
         with mock.patch.object(self.journal, "full_day", side_effect=RuntimeError("private path")):

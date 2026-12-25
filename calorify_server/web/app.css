@@ -118,6 +118,7 @@ main { max-width: 1140px; margin: 0 auto; padding: 16px max(16px, env(safe-area-
 .row > span:first-child { min-width: 0; overflow-wrap: anywhere; }
 .row small { display: block; color: var(--soft); font-size: 14px; }
 .tag { display: inline-block; margin-left: 8px; padding: 0 9px; border: 1.5px solid var(--rule); border-radius: 99px; color: var(--soft); font-size: 14px; }
+.tag.verified { background: var(--mint); border-color: var(--ink); color: #164034; }
 .weight { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; width: 100%; background: var(--sky); color: var(--sky-ink); text-align: left; cursor: pointer; }
 .weight b { font-size: 22px; }
 .empty-day { text-align: center; padding: 28px 18px; }

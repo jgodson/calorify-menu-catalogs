@@ -232,7 +232,7 @@ function addFood(day, chosenMeal) {
           list.replaceChildren(
             !input.value.trim() && result.foods.length ? h("p", { class: "soft small" }, "Logged most often") : "",
             h("ul", { class: "rows" }, result.foods.map((food) => h("li", {}, h("button", { class: "row", type: "button", onclick: () => showPortion(food, input.value) },
-              h("span", {}, food.name, food.estimate ? h("span", { class: "tag" }, "estimate") : null,
+              h("span", {}, food.name, food.verified ? h("span", { class: "tag verified" }, "verified") : null, food.estimate ? h("span", { class: "tag" }, "estimate") : null,
                 h("small", {}, [food.brand, food.serving.description].filter(Boolean).join(" · "))),
               h("span", { class: "number" }, whole(food.calories)))))),
             result.foods.length || !input.value.trim() ? "" : h("p", { class: "soft" }, online && result.note ? result.note : "Nothing matched."),
@@ -320,6 +320,7 @@ function foodFields(food) {
 function editFood(food) {
   openDialog(food ? "Edit food" : "New food", food ? "Days you've already logged keep their numbers." : null, (close) => {
     const [fields, read] = foodFields(food || {});
+    const [verifiedRow, verified] = checkbox("Verified (from nutrition label or official menu)", Boolean(food?.verified));
     const problem = h("p", { class: "error", role: "alert" });
     const save = h("button", { class: "button main" }, "Save");
     const id = food?.ref.slice(3);
@@ -331,9 +332,10 @@ function editFood(food) {
     return h("form", {
       onsubmit: (event) => {
         event.preventDefault();
-        attempt(save, async () => { await (food ? api("PATCH", `/api/foods/${id}`, read()) : api("POST", "/api/foods", read())); close(); draw(); }, problem);
+        const body = { ...read(), verified: verified.checked };
+        attempt(save, async () => { await (food ? api("PATCH", `/api/foods/${id}`, body) : api("POST", "/api/foods", body)); close(); draw(); }, problem);
       },
-    }, fields, problem, h("div", { class: "actions" }, remove || h("span"), save));
+    }, fields, verifiedRow, problem, h("div", { class: "actions" }, remove || h("span"), save));
   });
 }
 
@@ -1027,7 +1029,7 @@ async function foodsPage() {
     const wanted = filter.value.trim().toLowerCase();
     const found = foods.filter((food) => [food.name, food.brand, ...food.aliases].join(" ").toLowerCase().includes(wanted));
     list.replaceChildren(...(found.length ? found.map((food) => h("li", {}, h("button", { class: "row", onclick: () => editFood(food) },
-      h("span", {}, food.name, food.estimate ? h("span", { class: "tag" }, "estimate") : null, h("small", {}, [food.brand, food.serving.description].filter(Boolean).join(" · "))),
+      h("span", {}, food.name, food.verified ? h("span", { class: "tag verified" }, "verified") : null, food.estimate ? h("span", { class: "tag" }, "estimate") : null, h("small", {}, [food.brand, food.serving.description].filter(Boolean).join(" · "))),
       h("span", { class: "number" }, whole(food.calories))))) : [h("li", {}, h("p", { class: "soft empty-day" }, foods.length ? "No foods match." : "Foods you or your agent save will show up here."))]));
   };
   filter.addEventListener("input", show);

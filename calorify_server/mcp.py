@@ -32,6 +32,8 @@ Rules:
 - Enter nutrition for ONE serving and use quantity for how much was eaten. Never multiply or add numbers yourself.
 - Copy label values exactly. Leave out nutrients that aren't stated; don't write 0 for them.
 - Set estimate to true whenever the food or the portion is a guess.
+- Only set verified to true when a saved food's values came directly from a nutrition label photo or an official \
+published restaurant or manufacturer nutrition page (never for estimates or general web summaries).
 - Act on every warning in a result: fix it, or tell them.
 - Sizes and variants matter (small or large, milk or cream). If several match equally well, ask which one.
 - An entry with the source Apple Health is a whole day's total from their phone. It already counts towards the day, so \
@@ -62,6 +64,7 @@ FOOD_FIELDS = {
     "aliases": {"type": "array", "items": {"type": "string"}, "description": "Other names the person uses for it"},
     "source": {"type": "string", "description": "Where the numbers came from, such as Label photo or the site's name"},
     "source_url": {"type": "string"},
+    "verified": {"type": "boolean", "description": "true only when numbers came directly from a nutrition label photo or an official published restaurant/manufacturer menu"},
 }
 ENTRY_ID = {"type": "string", "description": "Entry id from log_food or get_day"}
 
@@ -95,7 +98,7 @@ def compact(value: object) -> object:
 def brief_food(food: dict) -> dict:
     """A search result without the aliases and minor details."""
     return {key: value for key, value in food.items() if key not in ("aliases", "nameFr", "sourceUrl")
-            and not (key == "estimate" and not value)}
+            and not (key in ("estimate", "verified") and not value)}
 
 
 def build_tools(journal: Journal, finder: FoodFinder) -> dict[str, Tool]:

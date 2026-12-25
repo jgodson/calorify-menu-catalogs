@@ -133,6 +133,9 @@ END;
 -- Track the last time an app synced for each person.
 ALTER TABLE settings ADD COLUMN last_synced_at TEXT;
 ALTER TABLE settings ADD COLUMN last_synced_by TEXT;
+""", """
+-- Track whether a saved food's numbers came directly from a nutrition label or official menu.
+ALTER TABLE foods ADD COLUMN verified INTEGER NOT NULL DEFAULT 0;
 """]
 
 
@@ -260,7 +263,8 @@ class Journal:
             "serving": {"description": row["serving_description"], "grams": row["serving_grams"],
                         "millilitres": row["serving_millilitres"]},
             "calories": row["calories"], "nutrients": json.loads(row["nutrients"]),
-            "source": row["source"], "sourceUrl": row["source_url"], "estimate": bool(row["estimate"]),
+            "source": row["source"], "sourceUrl": row["source_url"],
+            "estimate": bool(row["estimate"]), "verified": bool(row["verified"]),
         }
 
     def saved_foods(self) -> list[dict]:
@@ -284,6 +288,8 @@ class Journal:
         if not description:
             description = (f"{size['serving_grams']:g} g" if size["serving_grams"] else
                            f"{size['serving_millilitres']:g} mL" if size["serving_millilitres"] else "1 serving")
+        estimate = bool(food.get("estimate"))
+        verified = bool(food.get("verified")) and not estimate
         return {
             "name": text(food.get("name"), "name", required=True), "brand": text(food.get("brand"), "brand"),
             "barcode": barcode,
@@ -292,7 +298,7 @@ class Journal:
             "calories": number(food.get("calories"), "calories", maximum=MAX_CALORIES),
             "nutrients": json.dumps(clean_nutrients(food.get("nutrients"))),
             "source": text(food.get("source"), "source"), "source_url": web_url(food.get("source_url")),
-            "estimate": int(bool(food.get("estimate"))),
+            "estimate": int(estimate), "verified": int(verified),
         }
 
     def _insert_food(self, db: sqlite3.Connection, values: dict) -> str:
@@ -313,7 +319,7 @@ class Journal:
                     "aliases": current["aliases"], "serving_description": current["serving"]["description"],
                     "serving_grams": current["serving"]["grams"], "serving_millilitres": current["serving"]["millilitres"],
                     "calories": current["calories"], "source": current["source"], "source_url": current["sourceUrl"],
-                    "estimate": current["estimate"], **food,
+                    "estimate": current["estimate"], "verified": current["verified"], **food,
                     "nutrients": {**current["nutrients"], **(food.get("nutrients") or {})},
                 }
                 values, food_id = self.food_values(merged), ref.removeprefix("my:")
@@ -760,7 +766,7 @@ class Journal:
 
     @staticmethod
     def _food_diff(before: sqlite3.Row, row: dict) -> dict:
-        changed = {key: row[key] for key in ("name", "brand", "barcode", "aliases", "serving_description", "estimate")
+        changed = {key: row[key] for key in ("name", "brand", "barcode", "aliases", "serving_description", "estimate", "verified")
                    if row[key] != before[key]}
         for key in ("serving_grams", "serving_millilitres"):
             old, new = before[key], row[key]
@@ -845,7 +851,8 @@ class Journal:
             "aliases": json.loads(row["aliases"]), "serving_description": row["serving_description"],
             "serving_grams": row["serving_grams"], "serving_millilitres": row["serving_millilitres"],
             "calories": row["calories"], "nutrients": json.loads(row["nutrients"]),
-            "source": row["source"], "estimate": bool(row["estimate"]), "updated_at": whole_seconds(row["updated_at"]),
+            "source": row["source"], "estimate": bool(row["estimate"]), "verified": bool(row["verified"]),
+            "updated_at": whole_seconds(row["updated_at"]),
         }
 
     @staticmethod
