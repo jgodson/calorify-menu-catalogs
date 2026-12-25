@@ -3,12 +3,12 @@
 A small self-hosted food log. Tell your AI agent what you ate, and see your day on a web page. The server keeps the log, looks foods up and does the maths. It has no AI in it: any agent that speaks MCP can use it.
 
 - **MCP** at `/mcp`: search foods, look up barcodes, log, correct, undo, record weight, set targets, change the dashboard, read history.
-- **Web page** at `/`: your dashboard, meals, trends, the day's receipt and your foods, on a phone or computer.
+- **Web page** at `/`: your dashboard, meals, trends, the day's receipt, saved foods, and light/dark/system themes, on a phone or computer.
 - **Food lookup**: your own foods first, then restaurant menus, common whole foods and Open Food Facts.
-- **Restaurant menus** under Settings: also served as catalogues the Calorify iPhone app can subscribe to.
+- **Restaurant menus** under Settings: built on your server and synced automatically to connected Calorify iPhone apps.
 - **Several people**: each has their own log, weight and targets. Saved foods and menus are shared.
-- **Chat**: say what you ate on the web page, in the iPhone app or to Siri, and your own agent logs it.
-- **Phone sync** at `/api/sync`: the Calorify iPhone app and this server keep the same food log, weights, targets, dashboard and weight unit. The app also sends weight, nutrition and exercise calories from Apple Health.
+- **Chat**: floating chat popup on every web page (plus a dedicated Chat tab in the iPhone app and Siri shortcuts) — send text or a nutrition-label photo and your own agent logs it, with photo previews kept across reloads and devices for 24 hours.
+- **Phone sync** at `/api/sync`: the Calorify iPhone app *(coming soon to the App Store)* and this server stay in sync two ways for logged meals, weights, saved foods, restaurant catalogues, targets, dashboard layout and weight unit, plus optional Apple Health weight, nutrition and active energy sync.
 
 > **Personal use.** This repository contains code only. Menu data and your log stay on your own server and are never committed here. Run it on your home network or behind a VPN.
 
@@ -16,7 +16,7 @@ A small self-hosted food log. Tell your AI agent what you ate, and see your day 
 
 The first time it starts, the server prints a setup code in its log. Open the web page, enter the code and your name, and save the token it shows you in your password manager.
 
-Then add people and devices under **Settings**. Give each agent, app and browser its own token, so one can be turned off without affecting the rest. A token is shown once and stored only as a hash. Tokens can't manage people or other tokens unless you allow it when creating them, so leave that off for agents and phones.
+Then add people and devices under **Settings**. Give each agent, app and browser its own token, so one can be revoked without affecting the rest. A token is shown once and stored only as a hash. Tokens can't manage people or other tokens unless you allow it when creating them, so leave that off for agents and phones.
 
 Locked out? Make a new managing token on the server, for example with `kubectl exec` or `podman exec`:
 
@@ -40,17 +40,25 @@ The server tells the agent how to use its tools, so no extra prompt is needed. A
 
 ## Chat
 
-The web page and the iPhone app can pass messages and photos to your agent. This works with any agent that has an OpenAI-style chat API (`/v1/chat/completions`) and is connected to this server's MCP endpoint, as above. The server itself has no AI in it.
+The web page (via the floating chat popup) and the iPhone app can pass messages and photos to your agent. This works with any agent that has an OpenAI-style chat API (`/v1/chat/completions`) and is connected to this server's MCP endpoint, as above. The server itself has no AI in it.
 
-Under **Settings**, choose **Connect an agent** for a person, then enter the API's address, such as `https://agent.example.com/v1`, and its key. The agent logs food with its own Calorify token, so give it one made for that person.
+Under **Settings**, choose **Connect an agent** for a person, then enter:
+
+- **Agent API URL:** your agent's OpenAI-compatible endpoint, such as `https://agent.example.com/v1`.
+- **Agent API Key:** the API key for talking to your agent (optional if your agent doesn't require one).
+- **Model:** populated automatically once the server can reach `/models`, or enter one manually.
+
+Separately, configure your agent's MCP connection with a **Calorify device token** created for that person under **Settings**.
 
 - Everyone with a token for that person can talk to the agent, so only give it tools you'd trust them all with. Food lookups and this server's tools are enough.
 - The agent's key is stored in `calorify.db` so the server can use it, and is never shown again.
-- Photos are deleted after a day and messages after 30 days. Both are sent to your agent and the model it uses.
+- Photos are kept for 24 hours (so previews load across reloads and devices) and messages for 30 days. Both are sent to your agent and the model it uses.
 
 ## Connecting the iPhone app
 
-In Calorify, open **Settings → Your Server** and enter the server's address and a token made for the phone. Sync goes both ways: food logged by your agent or on the web page appears in the app, and food logged in the app appears here, along with weights, targets and later edits. Only changes are sent, and the app catches up the next time it can reach the server.
+> **Coming soon:** The Calorify iPhone app is currently in personal daily use and planned for the App Store. In the meantime, the server's web UI works on both desktop and mobile browsers, and any MCP client can log directly to `/mcp`.
+
+In Calorify, connect during initial setup or under **Settings → Your Server** with your server's address and a device token made for the phone. Sync goes both ways: logged meals, weights, saved foods, targets, dashboard layout and weight unit stay in sync across the phone, web page and agent, and restaurant menus built on the server sync to the app automatically. Only changes are sent, and the app catches up the next time it can reach the server.
 
 If the same food was changed in both places, a deletion wins, and otherwise the newest edit does. Totals from Apple Health can be deleted here but not edited, because the phone would put them back. Apps that write nutrition to Apple Health appear as one total per app per day, so log each food in one place or it counts twice.
 
@@ -101,14 +109,34 @@ Keep tokens in your secret store; never put them in this repository.
 
 Catalogues are served with strong ETags, so Calorify's automatic updates cost a tiny `304 Not Modified` when nothing changed.
 
-### Container
+### Container / Docker Compose
+
+Pure Python standard library — no `pip` dependencies to install.
 
 ```sh
-podman build -t calorify-server .
-podman run -p 8080:8080 -v calorify-data:/data -e TIMEZONE=America/Toronto calorify-server
+docker build -t calorify-server .
+docker run -d -p 8080:8080 -v calorify-data:/data -e TIMEZONE=America/Toronto --name calorify calorify-server
 ```
 
-The image runs as a non-root user and works with a read-only root filesystem (mount `/data` and a writable `/tmp`).
+Or with Docker Compose:
+
+```yaml
+services:
+  calorify:
+    build: .
+    ports:
+      - "8080:8080"
+    environment:
+      TIMEZONE: America/Toronto
+    volumes:
+      - calorify-data:/data
+    restart: unless-stopped
+
+volumes:
+  calorify-data:
+```
+
+(Works identically with `podman`.) The image runs as a non-root user and works with a read-only root filesystem (mount `/data` and a writable `/tmp`), and handles `SIGTERM`/`SIGINT` cleanly for fast restarts.
 
 ### Kubernetes
 
