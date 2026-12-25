@@ -482,10 +482,12 @@ function addWeight(day) {
   });
 }
 
-// MARK: The cookie. The same bites, in the same order, as the iPhone app.
+// MARK: The cookie. Starts with the same bottom-left bites as the iPhone app, then finishes the unclipped top-right by 100%.
 
-const BITES = [[140, 1, .13], [120, 1, .13], [160, 1, .13], [100, 1, .13], [180, 1, .13], [80, 1, .13], [200, 1, .13], [60, 1, .13],
-  [140, .62, .16], [110, .62, .16], [170, .6, .16], [80, .62, .16], [200, .6, .16], [130, .25, .2], [60, .35, .2], [0, 0, .32]];
+const BITES = [[140, 1, .14], [120, 1, .14], [160, 1, .14], [100, 1, .14], [180, 1, .14], [80, 1, .14], [200, 1, .14], [60, 1, .14],
+  [140, .62, .16], [110, .62, .16], [170, .6, .16], [80, .62, .16], [200, .6, .16], [225, .95, .15], [35, .95, .15],
+  [130, .25, .2], [60, .35, .2], [0, 0, .25], [245, .68, .19], [20, .68, .19], [275, .82, .18], [355, .82, .18],
+  [315, .52, .22], [315, .92, .32]];
 const CHIPS = [[28, 42], [50, 30], [45, 62], [70, 52], [25, 70], [60, 82], [78, 75], [15, 55]];
 const CRUMBS = [[30, 104, 5], [44, 110, 3.5], [26, 116, 4], [56, 104, 3], [38, 122, 4.5], [64, 114, 3]];
 
@@ -503,11 +505,14 @@ function cookie(progress) {
         .map(([cx, cy, r]) => s("circle", { cx, cy, r: Math.max(0, r + inset), fill: "#000" }));
     }));
   const mood = progress >= 1.1 ? "stuffed" : eaten >= 1 ? "content" : "chewing";
-  return s("svg", { class: "cookie", viewBox: "-14 -2 116 130", "aria-hidden": "true" },
+  const remaining = eaten < 1 ? [
     s("defs", {}, mask("cookie-ink", -.8), mask("cookie-dough", .8)),
     s("rect", { x: -10, y: -10, width: 120, height: 120, fill: "var(--outline)", mask: "url(#cookie-ink)" }),
     s("g", { mask: "url(#cookie-dough)" }, s("rect", { x: -10, y: -10, width: 120, height: 120, fill: "var(--sunflower)" }),
       CHIPS.map(([x, y], index) => s("rect", { x: x - 4.2, y: y - 3.5, width: 8.5, height: 7, rx: 2, fill: "#5c3824", transform: `rotate(${index * 37} ${x} ${y})` }))),
+  ] : [];
+  return s("svg", { class: "cookie", viewBox: "-14 -2 116 130", "aria-hidden": "true" },
+    ...remaining,
     CRUMBS.slice(0, Math.ceil(eaten * CRUMBS.length)).map(([cx, cy, size]) => s("circle", { cx, cy, r: size / 2, fill: "var(--sunflower)", stroke: "var(--outline)", "stroke-width": 1 })),
     eaten > 0 ? nibbles(mood) : null);
 }
@@ -521,7 +526,8 @@ function nibbles(mood) {
       ? s("path", { d: `M${side * 8} -7.5 L${side * 3.4} -4.8 L${side * 8} -2`, ...ink })
       : [s("circle", { cx: side * 5.7, cy: -4.6, r: 3.8, fill: "#fff", stroke: "#2c2c2a", "stroke-width": 1 }), s("circle", { cx: side * 5.7 + 1.4, cy: -6, r: 1.7, fill: "#2c2c2a" })]),
     mood === "chewing" ? s("ellipse", { cx: 0, cy: 7, rx: 3, ry: 2.5, fill: "#2c2c2a" })
-      : s("path", { d: stuffed ? "M-4 7 Q-2 4.6 0 7 T4 7" : "M-5.6 5 Q0 11 5.6 5", ...ink }));
+      : s("path", { d: stuffed ? "M-4 7 Q-2 4.6 0 7 T4 7" : "M-5.6 5 Q0 11 5.6 5", ...ink }),
+    s("circle", { cx: 5.8, cy: 12.2, r: 1.8, fill: "var(--sunflower)", stroke: "var(--outline)", "stroke-width": 1 }));
 }
 
 // MARK: Charts
