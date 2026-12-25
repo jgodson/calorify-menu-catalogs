@@ -1,0 +1,125 @@
+# Plain Kubernetes example (ignored by k8s/ automated deploys).
+# Build and push the image from the Dockerfile, then adjust the image name,
+# TIMEZONE, and Ingress host/class for your cluster and run:
+#   kubectl apply -f examples/kubernetes.yaml
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: calorify-data
+spec:
+  accessModes:
+    - ReadWriteOnce
+  # Uncomment to pick a specific StorageClass; omit to use your cluster default.
+  # storageClassName: local-path
+  resources:
+    requests:
+      storage: 2Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: calorify
+  labels:
+    app: calorify
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate # SQLite data volume is ReadWriteOnce
+  selector:
+    matchLabels:
+      app: calorify
+  template:
+    metadata:
+      labels:
+        app: calorify
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: server
+          image: your-registry.example.com/calorify-server:latest
+          env:
+            - name: DATA_DIR
+              value: /data
+            - name: PORT
+              value: "8080"
+            - name: TIMEZONE
+              value: America/Toronto
+            - name: REFRESH_INTERVAL_HOURS
+              value: "168"
+          ports:
+            - name: http
+              containerPort: 8080
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 3
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 30
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          resources:
+            requests:
+              cpu: 20m
+              memory: 64Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: calorify-data
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: calorify
+spec:
+  selector:
+    app: calorify
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: calorify
+spec:
+  # Set to your cluster's ingress class (e.g. traefik, nginx) and configure TLS.
+  # ingressClassName: traefik
+  rules:
+    - host: calorify.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: calorify
+                port:
+                  name: http

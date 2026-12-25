@@ -140,7 +140,13 @@ volumes:
 
 ### Kubernetes
 
-`k8s/` contains a Deployment, Service, Ingress, and PersistentVolumeClaim with `{{PLACEHOLDER}}` values in the style used by kube-manager "manifests" applications (`APP_NAME`, `NAMESPACE`, `IMAGE`, `HOSTNAME`, `SECRET_NAME`, `CONFIGMAP_NAME`, `REGISTRY_SECRET_NAME`). Replace them by hand for other tooling, set the storage class and ingress class for your cluster, and provide `UPLOAD_TOKEN` and `READ_TOKEN` through a Secret if you use them. `TIMEZONE` is optional and comes from a ConfigMap (the deploy target's environment variables in kube-manager).
+[`examples/kubernetes.yaml`](examples/kubernetes.yaml) is a plain, ready-to-edit manifest (PersistentVolumeClaim, Deployment, Service, and Ingress) for standard `kubectl apply` deployments. Build and push the image from the `Dockerfile`, update the image name, `TIMEZONE`, and Ingress host/class for your cluster, and apply it:
+
+```sh
+kubectl apply -f examples/kubernetes.yaml
+```
+
+*(Note: the separate `k8s/` folder contains templated manifests with `{{PLACEHOLDER}}` variables used by my own home-cluster deploy tool, `kube-manager`, to automate deploys from this repo — you don't need `kube-manager` to run Calorify.)*
 
 ### Backups
 
