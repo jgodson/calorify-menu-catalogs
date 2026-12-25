@@ -321,6 +321,11 @@ def make_handler(store: Store, config: Config, journal: Journal | None = None, a
                                               body.get("source"))
                 case ("DELETE", "weights", weight_id):
                     return journal.delete_weight(weight_id)
+                case ("POST", "exercise"):
+                    body = self.read_json()
+                    return journal.log_exercise(body.get("calories"), body.get("note"), body.get("day"), body.get("time"))
+                case ("DELETE", "exercise", entry_id):
+                    return journal.delete_exercise(entry_id)
                 case ("GET" | "HEAD", "sync"):
                     reply = journal.changes(query.get("since", 0), full="full" in query)
                     journal.record_sync(caller.label)

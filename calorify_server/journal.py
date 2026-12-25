@@ -136,6 +136,26 @@ ALTER TABLE settings ADD COLUMN last_synced_by TEXT;
 """, """
 -- Track whether a saved food's numbers came directly from a nutrition label or official menu.
 ALTER TABLE foods ADD COLUMN verified INTEGER NOT NULL DEFAULT 0;
+""", """
+-- Manual exercise entries synced two ways across web and phones (Apple Health daily totals stay in exercise).
+CREATE TABLE exercise_entries (
+    id TEXT PRIMARY KEY, person TEXT NOT NULL, day TEXT NOT NULL, recorded_at TEXT NOT NULL,
+    calories REAL NOT NULL, note TEXT, external_id TEXT, created_at TEXT NOT NULL,
+    UNIQUE (person, external_id)
+);
+CREATE INDEX exercise_entries_day ON exercise_entries (person, day);
+CREATE TRIGGER exercise_entries_insert_change AFTER INSERT ON exercise_entries BEGIN
+    DELETE FROM changes WHERE person = NEW.person AND kind = 'exercise_entries' AND record = COALESCE(NEW.external_id, 'server:' || NEW.id);
+    INSERT INTO changes (person, kind, record) VALUES (NEW.person, 'exercise_entries', COALESCE(NEW.external_id, 'server:' || NEW.id));
+END;
+CREATE TRIGGER exercise_entries_update_change AFTER UPDATE ON exercise_entries BEGIN
+    DELETE FROM changes WHERE person = NEW.person AND kind = 'exercise_entries' AND record = COALESCE(NEW.external_id, 'server:' || NEW.id);
+    INSERT INTO changes (person, kind, record) VALUES (NEW.person, 'exercise_entries', COALESCE(NEW.external_id, 'server:' || NEW.id));
+END;
+CREATE TRIGGER exercise_entries_delete_change AFTER DELETE ON exercise_entries BEGIN
+    DELETE FROM changes WHERE person = OLD.person AND kind = 'exercise_entries' AND record = COALESCE(OLD.external_id, 'server:' || OLD.id);
+    INSERT INTO changes (person, kind, record) VALUES (OLD.person, 'exercise_entries', COALESCE(OLD.external_id, 'server:' || OLD.id));
+END;
 """]
 
 
@@ -671,23 +691,23 @@ class Journal:
         deleted = body.get("deleted", {})
         if not isinstance(deleted, dict):
             raise LogError("deleted must be an object.")
-        lists = [part.get(key, []) for part in (body, deleted) for key in ("entries", "weights", "foods")]
+        lists = [part.get(key, []) for part in (body, deleted) for key in ("entries", "weights", "foods", "exercise_entries")]
         if not all(isinstance(items, list) and len(items) <= MAX_SYNC_RECORDS for items in lists):
-            raise LogError(f"entries, weights, foods and their deleted lists must each hold at most {MAX_SYNC_RECORDS} items.")
-        entries, weights, foods, gone_entries, gone_weights, gone_foods = lists
+            raise LogError(f"entries, weights, foods, exercise_entries and their deleted lists must each hold at most {MAX_SYNC_RECORDS} items.")
+        entries, weights, foods, exercise_entries, gone_entries, gone_weights, gone_foods, gone_exercise = lists
         exercise = body.get("exercise", [])
         if not isinstance(exercise, list) or len(exercise) > MAX_SYNC_RECORDS:
             raise LogError(f"exercise must be a list of up to {MAX_SYNC_RECORDS} days.")
-        if not all(isinstance(item, str) for item in [*gone_entries, *gone_weights, *gone_foods]):
+        if not all(isinstance(item, str) for item in [*gone_entries, *gone_weights, *gone_foods, *gone_exercise]):
             raise LogError("Deleted records are named by id.")
 
         skipped, saved = [], 0
         with self.write() as db:
-            for table, gone in (("entries", gone_entries), ("weights", gone_weights)):
+            for table, gone in (("entries", gone_entries), ("weights", gone_weights), ("exercise_entries", gone_exercise)):
                 db.executemany(f"DELETE FROM {table} WHERE person = ? AND external_id = ?",
                                [(self.person, record) for record in gone if not record.startswith(SERVER_ID)])
                 # Foods logged here can still be put back after the phone deletes them.
-                remove = "UPDATE entries SET deleted_at = ?" if table == "entries" else "DELETE FROM weights"
+                remove = "UPDATE entries SET deleted_at = ?" if table == "entries" else f"DELETE FROM {table}"
                 keep = " AND deleted_at IS NULL" if table == "entries" else ""
                 db.executemany(f"{remove} WHERE person = ? AND id = ?{keep}",
                                [((utc_now(),) if table == "entries" else ()) + (self.person, record.removeprefix(SERVER_ID))
@@ -697,7 +717,8 @@ class Journal:
                            [(now, now, record) for record in gone_foods if not record.startswith(SERVER_ID)])
             db.executemany("UPDATE foods SET archived_at = ?, updated_at = ? WHERE id = ? AND archived_at IS NULL",
                            [(now, now, record.removeprefix(SERVER_ID)) for record in gone_foods if record.startswith(SERVER_ID)])
-            for table, items, read in (("entries", entries, self._phone_entry), ("weights", weights, self._phone_weight)):
+            for table, items, read in (("entries", entries, self._phone_entry), ("weights", weights, self._phone_weight),
+                                       ("exercise_entries", exercise_entries, self._phone_exercise_entry)):
                 for item in items:
                     try:
                         row = read(item)
@@ -727,12 +748,12 @@ class Journal:
                 except LogError as error:
                     skipped.append({"id": item.get("day") if isinstance(item, dict) else None, "reason": str(error)})
                     continue
-                # The day's whole total, so 0 means there's none any more.
+                # The day's Apple Health activity total, so 0 means there's none any more.
                 db.execute("DELETE FROM exercise WHERE person = ? AND day = ?", (self.person, day))
                 if calories:
                     db.execute("INSERT INTO exercise (person, day, calories) VALUES (?, ?, ?)", (self.person, day, calories))
                 saved += 1
-        return {"saved": saved, "deleted": len(gone_entries) + len(gone_weights) + len(gone_foods), "skipped": skipped}
+        return {"saved": saved, "deleted": len(gone_entries) + len(gone_weights) + len(gone_foods) + len(gone_exercise), "skipped": skipped}
 
     def _save_food_from_phone(self, db: sqlite3.Connection, row: dict) -> int:
         """Inserts or updates a saved food from the phone. An archived food stays archived."""
@@ -818,7 +839,8 @@ class Journal:
             found = self.rows("SELECT * FROM changes WHERE (person = ? OR person = '') AND seq > ? ORDER BY seq LIMIT ?",
                               self.person, since, limit + 1)
             page = found[:limit]
-            result: dict = {"entries": [], "weights": [], "foods": [], "deleted": {"entries": [], "weights": [], "foods": []},
+            result: dict = {"entries": [], "weights": [], "foods": [], "exercise_entries": [],
+                            "deleted": {"entries": [], "weights": [], "foods": [], "exercise_entries": []},
                             "from": since, "cursor": page[-1]["seq"] if page else since, "more": len(found) > limit,
                             "targets": self.targets(self.day()), "dashboard": self.saved_dashboard(),
                             "weight_unit": self.saved_weight_unit(), "zone": self.zone.key,
@@ -841,7 +863,12 @@ class Journal:
                 if not rows or (kind == "entries" and rows[0]["deleted_at"]):
                     result["deleted"][kind].append(record)
                 else:
-                    result[kind].append({"id": record, **(self._entry_for_phone if kind == "entries" else self._weight_for_phone)(rows[0])})
+                    formatter = {
+                        "entries": self._entry_for_phone,
+                        "weights": self._weight_for_phone,
+                        "exercise_entries": self._exercise_entry_for_phone,
+                    }[kind]
+                    result[kind].append({"id": record, **formatter(rows[0])})
         return result
 
     @staticmethod
@@ -865,6 +892,11 @@ class Journal:
     @staticmethod
     def _weight_for_phone(row: sqlite3.Row) -> dict:
         return {"measured_at": whole_seconds(row["measured_at"]), "kg": row["kg"], "source": row["source"]}
+
+    @staticmethod
+    def _exercise_entry_for_phone(row: sqlite3.Row) -> dict:
+        return {"day": row["day"], "recorded_at": whole_seconds(row["recorded_at"]),
+                "calories": row["calories"], "note": row["note"]}
 
     @staticmethod
     def _instant(value: object, name: str) -> dt.datetime:
@@ -913,6 +945,18 @@ class Journal:
             "updated_at": utc_now(),
         }
 
+    def _phone_exercise_entry(self, item: object) -> dict:
+        if not isinstance(item, dict):
+            raise LogError("Each exercise entry must be an object.")
+        recorded = self._instant(item.get("recorded_at"), "recorded_at")
+        day = self.day(item["day"]) if item.get("day") else recorded.astimezone(self.zone).date().isoformat()
+        return {
+            "external_id": text(item.get("id"), "id", 300, required=True),
+            "day": day, "recorded_at": recorded.isoformat(),
+            "calories": positive(item.get("calories"), "calories", MAX_CALORIES),
+            "note": text(item.get("note"), "note", 200),
+        }
+
     # MARK: Reading
 
     def entries(self, day: str) -> list[dict]:
@@ -929,16 +973,64 @@ class Journal:
         return {"day": day, "entryCount": len(entries), "eaten": eaten, "targets": targets, "exercise": exercise,
                 "remaining": remaining}
 
-    def exercise(self, first: str, last: str) -> dict[str, float]:
-        """Calories the phone added to each day's budget."""
+    def log_exercise(self, calories: object, note: object = None, day: object = None, time: object = None) -> dict:
+        """Adds a manual exercise-calorie entry to a day's budget."""
+        amount = round(positive(calories, "calories", MAX_CALORIES), 1)
+        note_text = text(note, "note", 200)
+        day_str = self.day(day)
+        when = self.moment(day_str, time)
+        entry_id = uuid.uuid4().hex[:12]
+        with self.write() as db:
+            db.execute(
+                "INSERT INTO exercise_entries (id, person, day, recorded_at, calories, note, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (entry_id, self.person, day_str, when.astimezone(dt.timezone.utc).isoformat(), amount, note_text, utc_now()),
+            )
+        return {
+            "entry": {"id": entry_id, "day": day_str, "recordedAt": whole_seconds(when.astimezone(dt.timezone.utc).isoformat()),
+                      "calories": amount, "note": note_text},
+            "day": self.summary(day_str),
+        }
+
+    def delete_exercise(self, entry_id: str) -> dict:
+        with self.write() as db:
+            rows = self.rows("SELECT day FROM exercise_entries WHERE person = ? AND id = ?", self.person, entry_id)
+            if not rows:
+                raise LogError("No exercise entry with that id.")
+            db.execute("DELETE FROM exercise_entries WHERE person = ? AND id = ?", (self.person, entry_id))
+        return {"deleted": entry_id, "day": self.summary(rows[0]["day"])}
+
+    def exercise_entries(self, day: str) -> list[dict]:
+        return [
+            {"id": row["id"], "day": row["day"], "recordedAt": whole_seconds(row["recorded_at"]),
+             "calories": round(row["calories"], 1), "note": row["note"]}
+            for row in self.rows(
+                "SELECT id, day, recorded_at, calories, note FROM exercise_entries WHERE person = ? AND day = ? "
+                "ORDER BY recorded_at, created_at, rowid", self.person, day
+            )
+        ]
+
+    def health_exercise(self, first: str, last: str) -> dict[str, float]:
+        """Apple Health activity calories synced from the phone for each day."""
         return {row["day"]: round(row["calories"], 1) for row in self.rows(
             "SELECT day, calories FROM exercise WHERE person = ? AND day BETWEEN ? AND ?", self.person, first, last)}
+
+    def exercise(self, first: str, last: str) -> dict[str, float]:
+        """Total calories added to each day's budget: Apple Health activity plus manual entries."""
+        totals_by_day = self.health_exercise(first, last)
+        for row in self.rows(
+            "SELECT day, SUM(calories) AS total FROM exercise_entries WHERE person = ? AND day BETWEEN ? AND ? GROUP BY day",
+            self.person, first, last,
+        ):
+            totals_by_day[row["day"]] = round(totals_by_day.get(row["day"], 0) + row["total"], 1)
+        return totals_by_day
 
     def full_day(self, day: object = None) -> dict:
         day = self.day(day)
         entries = self.entries(day)
         return {
             **self.summary(day), "today": self.day(), "weight": self.weight_on(day), "weightUnit": self.weight_unit(),
+            "healthExercise": self.health_exercise(day, day).get(day, 0),
+            "exerciseEntries": self.exercise_entries(day),
             "meals": [{"meal": meal, "calories": round(sum(entry["calories"] for entry in found), 1), "entries": found}
                       for meal in MEALS if (found := [entry for entry in entries if entry["meal"] == meal])],
         }

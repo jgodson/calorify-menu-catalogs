@@ -778,6 +778,35 @@ class ServerTests(ServerTestCase):
         saved_by_name = {food["name"]: food for food in self.request("GET", "/api/foods/saved")[1]["foods"]}
         self.assertTrue(saved_by_name["Scanned Bar"]["verified"])
 
+    def test_manual_exercise_entries_sum_with_health_and_sync_both_ways(self):
+        # Apple Health daily total from phone + manual entry logged on web both raise the budget.
+        self.request("PUT", "/api/targets", {"calories": 2000})
+        self.request("POST", "/api/sync", {"exercise": [{"day": "2026-12-25", "calories": 220}]})
+        status, added, _ = self.request("POST", "/api/exercise", {"day": "2026-12-25", "calories": 150, "note": "Evening walk"})
+        self.assertEqual((status, added["day"]["exercise"], added["day"]["remaining"]["calories"]), (200, 370, 2370))
+
+        day = self.request("GET", "/api/day?day=2026-12-25")[1]
+        self.assertEqual((day["exercise"], day["healthExercise"]), (370, 220))
+        self.assertEqual(len(day["exerciseEntries"]), 1)
+        self.assertEqual(day["exerciseEntries"][0]["note"], "Evening walk")
+
+        # Web-logged entry appears in /api/sync for the phone.
+        changes = self.request("GET", "/api/sync")[1]
+        self.assertEqual([e["calories"] for e in changes["exercise_entries"]], [150])
+
+        # Phone-logged manual entry syncs up and deletes cleanly.
+        phone_sync = {"exercise_entries": [{
+            "id": "exercise:phone-1", "day": "2026-12-25", "recorded_at": "2026-12-25T15:00:00Z",
+            "calories": 100, "note": "Bike ride",
+        }]}
+        self.assertEqual(self.request("POST", "/api/sync", phone_sync)[:2], (200, {"saved": 1, "deleted": 0, "skipped": []}))
+        self.assertEqual(self.request("GET", "/api/day?day=2026-12-25")[1]["exercise"], 470)
+
+        entry_id = added["entry"]["id"]
+        self.assertEqual(self.request("DELETE", f"/api/exercise/{entry_id}")[1]["day"]["exercise"], 320)
+        self.assertEqual(self.request("POST", "/api/sync", {"deleted": {"exercise_entries": ["exercise:phone-1"]}})[0], 200)
+        self.assertEqual(self.request("GET", "/api/day?day=2026-12-25")[1]["exercise"], 220)
+
     def test_unexpected_failures_do_not_leak_details(self):
         server = MCPServer(self.journal, self.finder, "Sam")
         with mock.patch.object(self.journal, "full_day", side_effect=RuntimeError("private path")):

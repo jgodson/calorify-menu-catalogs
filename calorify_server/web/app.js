@@ -967,6 +967,51 @@ const mealCard = ({ meal, calories, entries }, day) => {
       h("span", { class: "number" }, whole(entry.calories)))))) : h("p", { class: "soft nothing-yet" }, "Nothing yet"));
 };
 
+function activityCard(day) {
+  const total = day.exercise || 0, health = day.healthExercise || 0;
+  const manual = (day.exerciseEntries || []).reduce((sum, item) => sum + item.calories, 0);
+  let detail = "Tap to add exercise calories";
+  if (total >= .5) {
+    if (health >= .5 && manual >= .5) detail = `Apple Health ${whole(health)} + manual ${whole(manual)} kcal`;
+    else if (health >= .5) detail = "From Apple Health";
+    else detail = "Manually entered";
+  }
+  return h("button", { class: "card activity", onclick: () => manageExercise(day) },
+    h("span", {}, "Activity budget"),
+    total >= .5 ? [h("b", {}, `+${whole(total)} kcal`), h("span", {}, detail)] : h("span", {}, detail));
+}
+
+function manageExercise(day) {
+  openDialog("Activity budget", dayName(day.day), (close) => {
+    const calories = numberInput({ required: true, min: 1, max: 20000, step: "1", placeholder: "250" });
+    const note = h("input", { maxlength: 200, placeholder: "Evening run (optional)" });
+    const problem = h("p", { class: "error", role: "alert" });
+    const save = h("button", { class: "button main" }, "Add exercise");
+    const entries = day.exerciseEntries || [], health = day.healthExercise || 0;
+    const list = entries.length ? h("ul", { class: "rows" }, entries.map((item) => h("li", { class: "row plain" },
+      h("span", {}, `+${whole(item.calories)} kcal`, item.note ? h("small", {}, item.note) : null),
+      h("button", {
+        class: "link", type: "button",
+        onclick: (event) => attempt(event.target, async () => { await api("DELETE", `/api/exercise/${item.id}`); close(); draw(); }, problem),
+      }, "Remove")))) : null;
+    return h("form", {
+      onsubmit: (event) => {
+        event.preventDefault();
+        attempt(save, async () => {
+          await api("POST", "/api/exercise", { day: day.day, calories: calories.valueAsNumber, note: note.value || null });
+          close();
+          draw();
+        }, problem);
+      },
+    },
+      health >= .5 ? h("p", { class: "small soft" }, `Apple Health is already adding +${whole(health)} kcal today. Manual entries add on top — don't count the same workout twice.`) : null,
+      list,
+      h("div", { class: "pair" }, field("Calories burned", calories), field("Note", note)),
+      problem,
+      h("div", { class: "actions" }, h("button", { class: "button", type: "button", onclick: close }, "Done"), save));
+  });
+}
+
 function weightCard(day) {
   const { weight } = day, change = weight?.weekChange;
   const trend = change === null || change === undefined ? "" : Math.abs(inUnit(change)) < .05 ? "same as last week" : `${change < 0 ? "down" : "up"} ${Math.abs(inUnit(change)).toFixed(1)} ${weightUnit()} this week`;
@@ -990,7 +1035,7 @@ async function todayPage(wanted) {
     dayBar(day, "today"),
     h("div", { class: "columns" },
       h("div", { class: "stack" }, dashboard(day),
-        h("button", { class: "button main", onclick: () => addFood(day.day) }, "Add food"), weightCard(day)),
+        h("button", { class: "button main", onclick: () => addFood(day.day) }, "Add food"), activityCard(day), weightCard(day)),
       h("div", { class: "stack wide-only" }, caloriesChart(week, "Calories, last 7 days", day.today), weightChart(month, "Weight, last 30 days"))),
   ];
 }
