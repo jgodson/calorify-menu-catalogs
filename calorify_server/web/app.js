@@ -569,11 +569,13 @@ const table = (headings, rows) => h("details", { class: "more" }, h("summary", {
   h("div", { class: "table-wrap" }, h("table", {}, h("thead", {}, h("tr", {}, headings.map((text) => h("th", { scope: "col" }, text)))),
     h("tbody", {}, rows.map((row) => h("tr", {}, row.map((text) => h("td", {}, text))))))));
 
-const LEFT = 46, HEIGHT = 230, TOP = 24, BOTTOM = 200;
+const LEFT = 46, HEIGHT = 220, TOP = 12, BOTTOM = 190;
 let WIDTH = 520;  // narrower on a phone, so chart text stays readable
 
-/** The one number worth reading off a chart, above the plot where marks can't run into it. */
-const chartNote = (text) => s("text", { x: WIDTH, y: 11, "text-anchor": "end", class: "strong" }, text);
+const targetLegend = (label, dashed = true) => h("p", { class: "soft small target-legend" },
+  h("span", {}, `Target ${label}`),
+  dashed ? s("svg", { class: "target-swatch", viewBox: "0 0 28 6", width: 28, height: 6, "aria-hidden": "true" },
+    s("line", { x1: 0, x2: 28, y1: 3, y2: 3 })) : null);
 
 function dayLabels(from, count, x) {
   const every = count <= 7 ? 1 : count <= 31 ? 7 : 21;
@@ -590,7 +592,11 @@ function metricChart(history, id, title, today) {
   const words = (value) => (isCalories ? `${whole(value)} calories` : withUnit(id, value));
   const days = history.days.filter((day) => valueOf(day) !== undefined);
   const target = history.targets?.[id];
-  const card = h("section", { class: "card" }, h("h2", {}, title));
+  const targetText = target ? (isCalories ? `${whole(target)} kcal` : withUnit(id, target)) : null;
+  const heading = h("div", { class: "chart-title" },
+    h("h2", {}, title),
+    targetText ? targetLegend(targetText, Boolean(days.length)) : null);
+  const card = h("section", { class: "card" }, h("div", { class: "chart-head" }, heading));
   if (!days.length) return card.append(h("p", { class: "soft" }, isCalories ? "Nothing logged in these days yet." : `No ${label.toLowerCase()} recorded in these days yet.`)), card;
   const marks = ticks(0, Math.max(...days.map(valueOf), target || 0, isCalories ? 500 : 1), 3);
   const slot = (WIDTH - LEFT) / count, width = Math.min(28, slot * .7), y = (value) => BOTTOM - value / marks.at(-1) * (BOTTOM - TOP);
@@ -606,8 +612,7 @@ function metricChart(history, id, title, today) {
         s("path", { class: `column${isCalories && budget && value > budget ? " over" : ""}${width < 9 ? " thin" : ""}`,
           d: `M${left} ${BOTTOM}V${top + round}q0 ${-round} ${round} ${-round}h${width - round * 2}q${round} 0 ${round} ${round}V${BOTTOM}Z` }));
     }),
-    target ? [s("line", { class: "target", x1: LEFT, x2: WIDTH, y1: y(target), y2: y(target) }),
-      s("line", { class: "target", x1: WIDTH - 128, x2: WIDTH - 104, y1: 6, y2: 6 }), chartNote(`Target ${amountOf(id, target)}`)] : null,
+    target ? s("line", { class: "target", x1: LEFT, x2: WIDTH, y1: y(target), y2: y(target) }) : null,
     dayLabels(history.from, count, x)));
   card.append(table(["Day", isCalories ? "Calories" : `${label} (${info(id).unit})`, "Target"],
     days.toReversed().map((day) => [dayName(day.day), amountOf(id, valueOf(day)), budgetOf(day) ? amountOf(id, budgetOf(day)) : "–"])));
@@ -621,7 +626,7 @@ function weightTrendText(weight) {
   if (change === null || change === undefined) return dayName(weight.day, { month: "short", day: "numeric" });
   return Math.abs(inUnit(change)) < .05
     ? "same as last week"
-    : `${change < 0 ? "down" : "up"} ${Math.abs(inUnit(change)).toFixed(1)} ${weightUnit()} this week`;
+    : `${change < 0 ? "↓" : "↑"} ${Math.abs(inUnit(change)).toFixed(1)} ${weightUnit()} this week`;
 }
 
 function weightChart(history, title, day = null) {
@@ -638,17 +643,17 @@ function weightChart(history, title, day = null) {
     : latest
       ? h("span", { class: "weight-badge plain" }, h("b", { class: "number" }, weightText(latest.kg)), sub ? h("small", {}, sub) : null)
       : null;
+  const values = points.map((point) => point.value);
+  const minVal = points.length ? Math.min(...values) : 0, maxVal = points.length ? Math.max(...values) : 0;
+  const minSpan = weightUnit() === "lb" ? 10 : 5, readingSpan = Math.max(maxVal - minVal, minSpan);
+  const showTargetLine = points.length >= 2 && targetValue !== null && targetValue >= minVal - readingSpan * 2 && targetValue <= maxVal + readingSpan * 2;
   const heading = h("div", { class: "chart-title" },
     h("h2", {}, title),
-    targetKg !== null ? h("p", { class: "soft small" }, `Target ${weightText(targetKg)}`) : null);
+    targetKg !== null ? targetLegend(weightText(targetKg), showTargetLine) : null);
   const card = h("section", { class: "card" }, h("div", { class: "chart-head" }, heading, badge));
   if (points.length < 2) {
     return card.append(h("p", { class: "soft" }, points.length ? `One weigh-in so far: ${weightText(points[0].kg)}.` : "No weigh-ins in these days yet.")), card;
   }
-  const values = points.map((point) => point.value);
-  const minVal = Math.min(...values), maxVal = Math.max(...values);
-  const minSpan = weightUnit() === "lb" ? 10 : 5, readingSpan = Math.max(maxVal - minVal, minSpan);
-  const showTargetLine = targetValue !== null && targetValue >= minVal - readingSpan * 2 && targetValue <= maxVal + readingSpan * 2;
   const low = showTargetLine ? Math.min(minVal, targetValue) : minVal;
   const high = showTargetLine ? Math.max(maxVal, targetValue) : maxVal;
   const marks = ticks(low - .3, high + .3, 3);
