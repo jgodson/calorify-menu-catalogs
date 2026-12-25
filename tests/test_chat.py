@@ -5,6 +5,8 @@ from __future__ import annotations
 import base64
 import json
 import threading
+import urllib.error
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest import mock
 
@@ -186,3 +188,25 @@ class ChatTests(test_food_log.ServerTestCase):
         chat.tidy()
         self.assertEqual(self.journal.rows("SELECT COUNT(*) FROM turns WHERE photo IS NOT NULL")[0][0], 0)
         self.assertEqual(self.journal.rows("SELECT COUNT(*) FROM turns")[0][0], 2)
+
+    def test_chat_photo_is_served_only_to_its_owner_while_retained(self):
+        turn = self.say("label", photo=PHOTO)
+        url = f"{self.base}/api/chat/{turn['id']}/photo"
+        req = urllib.request.Request(url, headers={"Authorization": f"Bearer {self.token}"})
+        with urllib.request.urlopen(req) as resp:
+            self.assertEqual(resp.status, 200)
+            self.assertEqual(resp.headers["Content-Type"], "image/jpeg")
+            self.assertEqual(resp.read(), b"\xff\xd8 pretend photo")
+
+        alex_id = self.access.add_person("Alex")["id"]
+        alex_token = self.access.add_token(alex_id, "Phone", False)["token"]
+        other_req = urllib.request.Request(url, headers={"Authorization": f"Bearer {alex_token}"})
+        with self.assertRaises(urllib.error.HTTPError) as err:
+            urllib.request.urlopen(other_req)
+        self.assertEqual(err.exception.code, 404)
+
+        with self.journal.write() as db:
+            db.execute("UPDATE turns SET photo = NULL WHERE id = ?", (turn["id"],))
+        with self.assertRaises(urllib.error.HTTPError) as err:
+            urllib.request.urlopen(req)
+        self.assertEqual(err.exception.code, 404)

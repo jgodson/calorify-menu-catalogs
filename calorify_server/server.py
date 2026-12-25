@@ -217,6 +217,11 @@ def make_handler(store: Store, config: Config, journal: Journal | None = None, a
                 if path == "/mcp":
                     return self.serve_mcp(caller)
                 parts = path.strip("/").split("/")[1:]
+                if self.command in ("GET", "HEAD") and len(parts) == 3 and parts[0] == "chat" and parts[2] == "photo":
+                    found = chat.photo(log_of(caller.person)[0], parts[1])
+                    if not found:
+                        return self.send_json(404, {"error": "Not found"})
+                    return self.send_body(200, found[1], found[0], {"Cache-Control": "private, max-age=3600"})
                 if parts[0] in ("people", "tokens"):
                     if not caller.manage:
                         return self.send_json(403, {"error": "This token can't manage people and devices."})

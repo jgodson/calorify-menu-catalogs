@@ -191,6 +191,13 @@ class Chat:
         row = self._row(journal.person, turn_id)
         return self._turn(journal, row) if row else None
 
+    def photo(self, journal: Journal, turn_id: str) -> tuple[str, bytes] | None:
+        """Returns the stored photo bytes and media type for a turn, while still retained."""
+        row = self._row(journal.person, turn_id)
+        if not row or not row["photo_type"] or not row["photo"]:
+            return None
+        return row["photo_type"], bytes(row["photo"])
+
     def send(self, journal: Journal, name: str, message: dict) -> dict:
         """Takes a message and answers right away; the agent's reply follows. Sending the same id again is safe."""
         person, turn_id = journal.person, str(message.get("id") or uuid.uuid4())

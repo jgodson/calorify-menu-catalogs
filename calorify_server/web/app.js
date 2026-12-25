@@ -655,13 +655,16 @@ function chatTurn(turn) {
     toast(`Deleted ${entry.name}`, "Undo", () => attempt(null, async () => { await api("POST", `/api/entries/${entry.id}/restore`); draw(); }));
     await draw();
   }) }, "Undo");
-  const sentPhoto = turn.photo ? chat.sentPhotos.get(turn.id) : null;
+  let photoEl = null;
+  if (turn.photo) {
+    const src = chat.sentPhotos.get(turn.id) || `/api/chat/${encodeURIComponent(turn.id)}/photo`;
+    const img = h("img", { src, alt: "Sent photo" });
+    photoEl = h("button", { class: "said-photo", type: "button", "aria-label": "View sent photo", onclick: () => previewPhoto(src) }, img);
+    img.addEventListener("error", () => { photoEl.replaceWith(h("span", { class: "tag" }, "Photo")); }, { once: true });
+  }
   return h("li", {},
     h("div", { class: "said" },
-      sentPhoto
-        ? h("button", { class: "said-photo", type: "button", "aria-label": "View sent photo", onclick: () => previewPhoto(sentPhoto) },
-            h("img", { src: sentPhoto, alt: "Sent photo" }))
-        : turn.photo ? h("span", { class: "tag" }, "Photo") : null,
+      photoEl,
       turn.text ? h("span", {}, turn.text) : null),
     h("div", { class: "answer" },
       turn.state === "waiting" ? h("p", { class: "soft" }, "Working on it…") : turn.error ? h("p", { class: "error" }, turn.error) : h("p", {}, turn.reply),
