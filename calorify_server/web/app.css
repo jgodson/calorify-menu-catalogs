@@ -295,7 +295,7 @@ label.check input { width: 22px; height: 22px; accent-color: #1d9e75; }
 
 @media (min-width: 900px) {
   main { padding-top: 26px; padding-bottom: 48px; }
-  .top { display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; gap: 12px; background: var(--page); border-bottom: 3px solid var(--outline); padding: 12px max(24px, calc((100vw - 1108px) / 2)); }
+  .top { position: sticky; top: 0; z-index: 10; display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; gap: 12px; background: var(--page); border-bottom: 3px solid var(--outline); padding: 12px max(24px, calc((100vw - 1108px) / 2)); }
   .top .brand { display: block; }
   .top-status { display: flex; }
   .top nav { position: static; gap: 10px; background: none; border: 0; padding: 0; }
