@@ -615,8 +615,28 @@ function metricChart(history, id, title, today) {
 }
 const caloriesChart = (history, title, today) => metricChart(history, "calories", title, today);
 
-function weightChart(history, title) {
-  const card = h("section", { class: "card" }, h("h2", {}, title)), points = history.weights.map((point) => ({ ...point, value: inUnit(point.kg) }));
+function weightTrendText(weight) {
+  if (!weight) return "";
+  const change = weight.weekChange;
+  if (change === null || change === undefined) return dayName(weight.day, { month: "short", day: "numeric" });
+  return Math.abs(inUnit(change)) < .05
+    ? "same as last week"
+    : `${change < 0 ? "down" : "up"} ${Math.abs(inUnit(change)).toFixed(1)} ${weightUnit()} this week`;
+}
+
+function weightChart(history, title, day = null) {
+  const points = history.weights.map((point) => ({ ...point, value: inUnit(point.kg) }));
+  const latest = day?.weight ?? (points.length ? points.at(-1) : null);
+  const sub = day?.weight ? weightTrendText(day.weight)
+    : latest ? dayName(latest.day, { month: "short", day: "numeric" }) : "";
+  const badge = day
+    ? h("button", { class: "weight-badge", type: "button", onclick: () => addWeight(day.day), "aria-label": latest ? `Weight ${weightText(latest.kg)}, log a weigh-in` : "Log weight" },
+        latest ? [h("b", { class: "number" }, weightText(latest.kg)), sub ? h("small", {}, sub) : null]
+          : h("b", {}, "+ Log weight"))
+    : latest
+      ? h("span", { class: "weight-badge plain" }, h("b", { class: "number" }, weightText(latest.kg)), sub ? h("small", {}, sub) : null)
+      : null;
+  const card = h("section", { class: "card" }, h("div", { class: "chart-head" }, h("h2", {}, title), badge));
   if (points.length < 2) {
     return card.append(h("p", { class: "soft" }, points.length ? `One weigh-in so far: ${weightText(points[0].kg)}.` : "No weigh-ins in these days yet.")), card;
   }
@@ -635,7 +655,6 @@ function weightChart(history, title) {
         s("rect", { class: "hit", x: near(index, -1), y: TOP, width: near(index, 1) - near(index, -1), height: BOTTOM - TOP }),
         index === places.length - 1 || places.length <= 12 ? s("circle", { class: "dot", cx: place.x, cy: place.y, r: 5 }) : null);
     }),
-    chartNote(`Latest ${weightText(last.kg)}`),
     dayLabels(history.from, count, x)));
   card.append(table(["Day", "Weight"], places.toReversed().map((place) => [dayName(place.day), weightText(place.kg)])));
   return card;
@@ -1013,10 +1032,9 @@ function manageExercise(day) {
 }
 
 function weightCard(day) {
-  const { weight } = day, change = weight?.weekChange;
-  const trend = change === null || change === undefined ? "" : Math.abs(inUnit(change)) < .05 ? "same as last week" : `${change < 0 ? "down" : "up"} ${Math.abs(inUnit(change)).toFixed(1)} ${weightUnit()} this week`;
+  const { weight } = day;
   return h("button", { class: "card weight", onclick: () => addWeight(day.day) }, h("span", {}, "Weight"),
-    weight ? [h("b", {}, weightText(weight.kg)), h("span", {}, trend || dayName(weight.day, { month: "short", day: "numeric" }))] : h("span", {}, "Tap to log it"));
+    weight ? [h("b", {}, weightText(weight.kg)), h("span", {}, weightTrendText(weight))] : h("span", {}, "Tap to log it"));
 }
 
 /** The day's name with arrows to the days either side. Today and Meals share the day, as in the app. */
@@ -1035,8 +1053,11 @@ async function todayPage(wanted) {
     dayBar(day, "today"),
     h("div", { class: "columns" },
       h("div", { class: "stack" }, dashboard(day),
-        h("button", { class: "button main", onclick: () => addFood(day.day) }, "Add food"), activityCard(day), weightCard(day)),
-      h("div", { class: "stack wide-only" }, caloriesChart(week, "Calories, last 7 days", day.today), weightChart(month, "Weight, last 30 days"))),
+        h("button", { class: "button main", onclick: () => addFood(day.day) }, "Add food"),
+        h("div", { class: "narrow-only" }, weightCard(day))),
+      h("div", { class: "stack" },
+        h("div", { class: "stack wide-only" }, caloriesChart(week, "Calories, last 7 days", day.today), weightChart(month, "Weight, last 30 days", day)),
+        activityCard(day))),
   ];
 }
 
